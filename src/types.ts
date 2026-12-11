@@ -49,6 +49,18 @@ export interface EtfMeta {
   updatedAt?: string
   /** 昨收 */
   prevClose?: number
+  /** 近 250 日价格分位（%） */
+  pct1y?: number
+  /** 全部样本价格分位（%） */
+  pctAll?: number
+  /** 参与分位计算的交易日数 */
+  sampleDays?: number
+  /** 序列首日 YYYY-MM-DD */
+  firstDate?: string
+  /** 上市不满 3 年（样本 < 750 支） */
+  listedShort?: boolean
+  /** 分位口径：price=长周期前复权价格分位 */
+  pctBasis?: 'price' | 'pe'
 }
 
 /** 费率配置（对应表 fee_config） */
@@ -94,8 +106,10 @@ export interface EtfPlan {
   code: string
   /** 预算权重 %（同组合内归一化前） */
   weightPct: number
-  /** 动态底仓比例 0-1 */
+  /** 动态底仓比例 0-1（basePctAuto=false 时以此为最终值） */
   basePct: number
+  /** 底仓是否跟随分位自动推导（默认 true；手动拖过滑块后置 false） */
+  basePctAuto?: boolean
   riskMode: RiskMode
   small: GridSpec
   large: GridSpec

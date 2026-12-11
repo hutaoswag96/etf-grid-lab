@@ -180,7 +180,8 @@ function notify() {
 function hydrate() {
   customEtfs = readJson<EtfMeta[]>(K_CUSTOM, []).filter((m) => m && m.code)
   customEtfs.forEach((m) => {
-    ETF_MAP[m.code] = { ...m, custom: true }
+    // 保留建档时的 custom 标记：自动抓取行情的标的不算「手动录入」
+    ETF_MAP[m.code] = { ...m, custom: m.custom ?? true }
   })
   corrOverrides = readJson<Record<string, number>>(K_CORR, {})
   metaOverrides = readJson<Record<string, Partial<EtfMeta>>>(K_OVERRIDE, {})
@@ -188,6 +189,21 @@ function hydrate() {
   Object.entries(metaOverrides).forEach(([code, patch]) => {
     const base = ETF_MAP[code]
     if (base && !base.custom) Object.assign(base, patch)
+  })
+  // 旧缓存迁移：把已缓存序列的长周期分位同步到元数据，避免重启后回到 1 年口径的旧值
+  Object.keys(ETF_MAP).forEach((code) => {
+    const m = ETF_MAP[code]
+    const s = getSeries(code)
+    if (!m || !s || m.dataSource !== 'remote') return
+    if (s.pct3y !== undefined) {
+      m.pct3y = s.pct3y
+      m.percentile = s.pct3y
+    }
+    if (s.pct1y !== undefined) m.pct1y = s.pct1y
+    if (s.pctAll !== undefined) m.pctAll = s.pctAll
+    if (s.sampleDays !== undefined) m.sampleDays = s.sampleDays
+    if (s.listedShort !== undefined) m.listedShort = s.listedShort
+    m.pctBasis = 'price'
   })
 }
 hydrate()
@@ -253,8 +269,15 @@ export function applySeries(data: SeriesData): EtfMeta {
     shortName: short,
     refPrice: data.price,
     prevClose: data.prevClose,
-    percentile: data.pct1y,
+    // 主口径：长周期（3 年，样本不足则全部历史）前复权价格分位，直接驱动底仓公式
+    percentile: data.pct3y,
+    pct1y: data.pct1y,
     pct3y: data.pct3y,
+    pctAll: data.pctAll,
+    sampleDays: data.sampleDays,
+    firstDate: data.firstDate,
+    listedShort: data.listedShort,
+    pctBasis: 'price',
     annualVol: data.vol1y,
     settlement: guessT0(data.code, data.name) ? 'T+0' : 'T+1',
     market: /^513/.test(data.code) ? 'HK' : 'A',
@@ -271,14 +294,20 @@ export function applySeries(data: SeriesData): EtfMeta {
       market: /^513/.test(data.code) ? 'HK' : 'A',
       settlement: guessT0(data.code, data.name) ? 'T+0' : 'T+1',
       refPrice: data.price,
-      percentile: data.pct1y,
+      percentile: data.pct3y,
       annualVol: data.vol1y,
       category: guessCategory(data.code, data.name),
       indexName: data.name || data.code,
       lotSize: 100,
       // 自动抓取的标的不是「手动录入」，不进离线表单列表
       custom: false,
+      pct1y: data.pct1y,
       pct3y: data.pct3y,
+      pctAll: data.pctAll,
+      sampleDays: data.sampleDays,
+      firstDate: data.firstDate,
+      listedShort: data.listedShort,
+      pctBasis: 'price',
       prevClose: data.prevClose,
       dataSource: 'remote',
       updatedAt: data.updatedAt,

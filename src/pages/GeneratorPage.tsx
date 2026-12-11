@@ -7,6 +7,7 @@ import {
   Check,
   Coins,
   Grid2x2,
+  Info,
   Layers,
   Plus,
   Shield,
@@ -224,19 +225,24 @@ function Metric({
   value,
   sub,
   accent,
+  hint,
 }: {
   label: string
   value: string
   sub?: string
   accent: string
+  hint?: string
 }) {
   return (
     <div>
-      <div className="text-[10px] muted">{label}</div>
+      <div className="text-[10px] muted flex items-center gap-1" title={hint}>
+        {label}
+        {hint && <Info size={9} className="opacity-50 shrink-0" />}
+      </div>
       <div className="text-[15px] font-semibold num leading-tight" style={{ color: accent }}>
         {value}
       </div>
-      {sub && <div className="text-[10px] muted num truncate">{sub}</div>}
+      {sub && <div className="text-[10px] muted num truncate" title={sub}>{sub}</div>}
     </div>
   )
 }
@@ -453,6 +459,7 @@ export default function GeneratorPage() {
   const applyMode = (mode: RiskMode) => {
     updatePlan(meta.code, {
       basePct: computeBasePct(meta.percentile, mode),
+      basePctAuto: true,
       ...defaultGridParams(mode),
       riskMode: mode,
     })
@@ -684,6 +691,13 @@ export default function GeneratorPage() {
                     )}
                     <div
                       className="text-[10px] num"
+                      title={
+                        m?.dataSource === 'remote'
+                          ? m?.listedShort
+                            ? '上市不满3年，按全部历史计算（前复权收盘价 ≤ 现价的占比）'
+                            : `近 3 年前复权价格分位（${m?.sampleDays ?? 0} 个交易日）`
+                          : '内置演示参数；点「刷新行情」后按真实长周期分位计算'
+                      }
                       style={{
                         color:
                           (m?.percentile ?? 0) < 20
@@ -693,7 +707,8 @@ export default function GeneratorPage() {
                               : 'var(--muted)',
                       }}
                     >
-                      分位 {(m?.percentile ?? 0).toFixed(1)}%
+                      {m?.dataSource === 'remote' ? '价格分位' : '分位'} {(m?.percentile ?? 0).toFixed(1)}%
+                      {m?.listedShort ? '*' : ''}
                     </div>
                   </div>
                   <div className="hidden sm:flex flex-1 items-center gap-2 min-w-0">
@@ -868,7 +883,21 @@ export default function GeneratorPage() {
             />
             <div className="grid grid-cols-2 gap-2">
               <Metric label="参考价" value={meta.refPrice.toFixed(3)} accent="var(--text)" sub={`${meta.settlement} · ${meta.market === 'HK' ? '港股通' : 'A股'}`} />
-              <Metric label="历史估值分位" value={pct(meta.percentile / 100, 1)} accent="var(--muted)" sub={meta.indexName} />
+              <Metric
+                label={meta.dataSource === 'remote' ? '长周期价格分位' : '估值分位（演示）'}
+                value={pct(meta.percentile / 100, 1)}
+                accent="var(--muted)"
+                sub={
+                  meta.dataSource === 'remote'
+                    ? `${meta.listedShort ? '上市不满3年，按全部历史' : `近 3 年 · ${meta.sampleDays ?? 0} 个交易日`}`
+                    : meta.indexName
+                }
+                hint={
+                  meta.dataSource === 'remote'
+                    ? '前复权收盘价在近 3 年（750 交易日）区间中的分位：历史收盘价 ≤ 现价的占比。商品/债券/跨境等无 PE 的标的只能用价格分位。'
+                    : '内置演示参数，抓取真实行情后自动替换'
+                }
+              />
               <Metric
                 label="年化波动率"
                 value={pct(meta.annualVol, 1)}
@@ -876,8 +905,8 @@ export default function GeneratorPage() {
                 sub={meta.dataSource === 'remote' ? '近 250 日日收益' : '演示参数'}
               />
               <Metric
-                label="近 3 年分位"
-                value={meta.pct3y !== undefined ? pct(meta.pct3y / 100, 1) : '—'}
+                label="近 1 年分位"
+                value={meta.pct1y !== undefined ? pct(meta.pct1y / 100, 1) : '—'}
                 accent="var(--muted)"
                 sub={meta.updatedAt ? `更新 ${new Date(meta.updatedAt).toLocaleDateString('zh-CN')}` : '未拉取行情'}
               />
@@ -945,11 +974,29 @@ export default function GeneratorPage() {
               min={0.05}
               max={0.85}
               step={0.01}
-              onChange={(v) => updatePlan(meta.code, { basePct: v })}
+              onChange={(v) => updatePlan(meta.code, { basePct: v, basePctAuto: false })}
               format={(v) => pct(v, 1)}
-              hint="分位公式给出的默认值，可手动覆盖"
+              hint="默认按长周期分位自动推导；拖动滑块即切换为手动覆盖"
               accent="var(--base)"
             />
+            <div className="flex items-center justify-between text-[10px] -mt-2">
+              <span className="muted">
+                {activePlan.basePctAuto === false
+                  ? '手动覆盖中（不再随分位变化）'
+                  : `自动：${meta.percentile.toFixed(1)}% 分位 → ${pct(
+                      computeBasePct(meta.percentile, strategy.riskMode),
+                      1,
+                    )}`}
+              </span>
+              {activePlan.basePctAuto === false && (
+                <button
+                  className="btn btn-ghost h-5 px-1.5 text-[10px]"
+                  onClick={() => updatePlan(meta.code, { basePctAuto: true })}
+                >
+                  恢复自动
+                </button>
+              )}
+            </div>
             <div>
               <SliderRow
                 label="小网步长（等比）"

@@ -46,6 +46,7 @@ export function AddEtfModal({
   const [err, setErr] = useState<string | null>(null)
   const [result, setResult] = useState<EtfMeta | null>(null)
   const [manualOpen, setManualOpen] = useState(false)
+  const [advancedPctOpen, setAdvancedPctOpen] = useState(false)
   const [proxyOpen, setProxyOpen] = useState(false)
   const [proxyDraft, setProxyDraft] = useState(getProxy())
   const inputRef = useRef<HTMLInputElement>(null)
@@ -337,7 +338,7 @@ export function AddEtfModal({
             </div>
           )}
           <div className="text-[10.5px] muted mt-1.5 leading-relaxed">
-            支持 <b>代码</b>（588000）、<b>中文</b>（证券 / 红利 / 恒生科技）、<b>拼音简写</b>（zq / hs）模糊搜索：↑↓ 选择、回车添加。选中后自动识别交易所与 T+0，按近 250 日收益算年化波动率，按近 1 年 / 3 年价格区间算估值分位。
+            支持 <b>代码</b>（588000）、<b>中文</b>（证券 / 红利 / 恒生科技）、<b>拼音简写</b>（zq / hs）模糊搜索：↑↓ 选择、回车添加。选中后自动识别交易所与 T+0，按近 250 日收益算年化波动率，按 <b>近 3 年前复权收盘价分位</b>自动定底仓，全程无需手动填分位。
           </div>
 
           {/* 成功结果 */}
@@ -357,9 +358,17 @@ export function AddEtfModal({
                 <Chip k="现价" v={result.refPrice.toFixed(3)} />
                 <Chip k="昨收" v={(result.prevClose ?? result.refPrice).toFixed(3)} />
                 <Chip k="年化波动" v={`${(result.annualVol * 100).toFixed(1)}%`} />
-                <Chip k="近1年分位" v={`${result.percentile.toFixed(1)}%`} />
-                <Chip k="近3年分位" v={`${(result.pct3y ?? 0).toFixed(1)}%`} />
+                <Chip
+                  k={result.listedShort ? '价格分位（全部历史）' : '价格分位（近3年）'}
+                  v={`${result.percentile.toFixed(1)}%`}
+                />
+                <Chip k="近1年分位（参考）" v={`${(result.pct1y ?? result.percentile).toFixed(1)}%`} />
                 <Chip k="交易制度" v={result.settlement} />
+              </div>
+              <div className="text-[10px] muted mt-1.5 leading-relaxed">
+                {result.listedShort
+                  ? `上市不满 3 年，按全部历史计算（样本 ${result.sampleDays ?? 0} 个交易日${result.firstDate ? `，${result.firstDate} 起` : ''}）`
+                  : `分位由近 3 年前复权收盘价（${result.sampleDays ?? 0} 个交易日）自动算出，已直接用于底仓比例`}
               </div>
             </div>
           )}
@@ -517,23 +526,45 @@ export function AddEtfModal({
                 prefix="¥"
                 onChange={(v) => setForm({ ...form, refPrice: v })}
               />
-              <div>
-                <label className="label">
-                  估值历史百分位：
-                  <span className="num" style={{ color: 'var(--text)' }}>{form.percentile.toFixed(1)}%</span>
-                </label>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  step={0.1}
-                  value={form.percentile}
-                  onChange={(e) => setForm({ ...form, percentile: Number(e.target.value) })}
-                />
-              </div>
             </div>
             <div className="text-[10px] muted">
               离线数据没有真实 K 线，K 线页用「参考价 + 类别波动率」模拟绘制；之后点「刷新行情」即可换成真实序列。
+              分位与底仓比例由系统自动计算，无需手动填写。
+            </div>
+
+            {/* 高级：手动覆盖分位（默认折叠，日常无需干预） */}
+            <div className="rounded-[7px]" style={{ border: '1px solid var(--border)' }}>
+              <button
+                type="button"
+                className="w-full flex items-center gap-1.5 px-2 py-1.5 text-[11px]"
+                style={{ color: advancedPctOpen ? 'var(--text)' : 'var(--muted)' }}
+                onClick={() => setAdvancedPctOpen((v) => !v)}
+              >
+                <ChevronDown
+                  size={12}
+                  style={{ transform: advancedPctOpen ? 'none' : 'rotate(-90deg)', transition: 'transform .15s' }}
+                />
+                高级：手动覆盖分位
+                <span className="ml-auto num text-[10px]" style={{ color: 'var(--muted)' }}>
+                  {form.percentile.toFixed(1)}%
+                </span>
+              </button>
+              {advancedPctOpen && (
+                <div className="px-2 pb-2 animate-in">
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={0.1}
+                    value={form.percentile}
+                    onChange={(e) => setForm({ ...form, percentile: Number(e.target.value) })}
+                  />
+                  <div className="text-[10px] muted leading-relaxed mt-1">
+                    正常流程不需要动这里：抓取真实行情后会按<b>近 3 年前复权收盘价分位</b>（历史收盘价 ≤ 现价的占比）自动写入并驱动动态底仓。
+                    只有在你确信需要用别处算出的估值分位时才手动覆盖。
+                  </div>
+                </div>
+              )}
             </div>
             <button className="btn btn-primary w-full justify-center" onClick={submitManual}>
               <Plus size={12} /> {isEditing ? '保存修改' : '用离线数据加入组合'}

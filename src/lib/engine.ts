@@ -25,6 +25,7 @@ export function makePlan(code: string, riskMode: RiskMode, weightPct = 0, enable
     large: { ...g.large },
     smallShare: 0.375,
     maxPoolShare: 0.5,
+    basePctAuto: true,
     enabled,
   }
 }
@@ -35,8 +36,13 @@ export function computeEtfPlan(
   meta: EtfMeta,
   budget: number,
   fee: Strategy['fee'],
+  riskMode: RiskMode = plan.riskMode,
 ): EtfComputation {
-  const basePct = clamp(plan.basePct, 0, 1)
+  // 默认跟随分位自动推导底仓；用户手动拖过滑块（basePctAuto=false）才用存值
+  const basePct =
+    plan.basePctAuto === false
+      ? clamp(plan.basePct, 0, 1)
+      : clamp(computeBasePct(meta.percentile, riskMode), 0, 1)
   const baseAmount = round2(budget * basePct)
   const cashAmount = round2(budget - baseAmount)
   const smallShare = clamp(plan.smallShare, 0.05, 0.95)
@@ -104,7 +110,9 @@ export function computePortfolio(strategy: Strategy): PortfolioResult {
   for (const plan of active) {
     const meta = ETF_MAP[plan.code]
     const w = weightSum > 0 ? Math.max(0, plan.weightPct) / weightSum : 1 / Math.max(1, active.length)
-    etfs.push(computeEtfPlan(plan, meta, round2(strategy.totalCapital * w), strategy.fee))
+    etfs.push(
+      computeEtfPlan(plan, meta, round2(strategy.totalCapital * w), strategy.fee, strategy.riskMode),
+    )
   }
 
   const totalBase = round2(etfs.reduce((s, e) => s + e.baseAmount, 0))

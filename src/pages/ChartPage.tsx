@@ -372,9 +372,12 @@ export default function ChartPage() {
               <span>
                 最新 <span className="num font-semibold" style={{ color: 'var(--text)' }}>{last.toFixed(3)}</span>
               </span>
-              <span className="num">估值分位 {meta.percentile.toFixed(1)}%</span>
+              <span className="num" title={meta.dataSource === 'remote' ? '前复权收盘价在长周期区间中的分位（历史收盘价 ≤ 现价的占比）' : '演示参数'}>
+                {meta.dataSource === 'remote' ? '价格分位' : '估值分位'} {meta.percentile.toFixed(1)}%
+                {meta.listedShort ? '（上市不满3年，按全部历史）' : ''}
+              </span>
               <span className="num">年化波动 {pct(meta.annualVol, 1)}</span>
-              {meta.pct3y !== undefined && <span className="num">近3年分位 {meta.pct3y.toFixed(1)}%</span>}
+              {meta.pct1y !== undefined && <span className="num">近1年分位 {meta.pct1y.toFixed(1)}%</span>}
               <span className="num">成交点 {trades.filter((t) => t.code === meta.code).length}</span>
             </div>
           </div>

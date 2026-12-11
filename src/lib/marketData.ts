@@ -92,8 +92,18 @@ export interface SeriesData {
   /** 最新日收益率序列（与 bars 对齐，首日缺失） */
   returns: { date: string; ret: number }[]
   vol1y: number
+  /** 近 250 日价格分位（%） */
   pct1y: number
+  /** 近 750 日价格分位（%）；样本不足 750 支时等同于全部历史 */
   pct3y: number
+  /** 全部样本价格分位（%） */
+  pctAll: number
+  /** 参与分位计算的交易日数量 */
+  sampleDays: number
+  /** 序列首日（YYYY-MM-DD） */
+  firstDate: string
+  /** 上市不满 3 年（样本 < 750 支） */
+  listedShort: boolean
   price: number
   prevClose: number
   source: 'eastmoney' | 'tencent' | 'proxy'
@@ -256,6 +266,28 @@ function pickRealtime(j: any, code: string): QuoteData {
   }
 }
 
+/** 统一整理：按日期升序、去重、剔除无效价（ETF 历史常因复权/停牌出现乱序或空行） */
+function normalizeBars(bars: KBar[]): KBar[] {
+  const seen = new Set<string>()
+  const out: KBar[] = []
+  for (const b of bars) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(b.date))) continue
+    if (!(b.close > 0) || !Number.isFinite(b.close)) continue
+    if (seen.has(b.date)) continue
+    seen.add(b.date)
+    out.push({
+      date: b.date,
+      open: b.open > 0 ? b.open : b.close,
+      high: Math.max(b.high > 0 ? b.high : b.close, b.close),
+      low: Math.min(b.low > 0 ? b.low : b.close, b.close),
+      close: b.close,
+      volume: Number.isFinite(b.volume) ? b.volume : 0,
+    })
+  }
+  out.sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0))
+  return out
+}
+
 function pickEastmoneyKline(j: any): { name: string; bars: KBar[] } {
   const d = j?.data
   if (!d?.klines?.length) throw new Error('无 K 线数据')
@@ -270,7 +302,7 @@ function pickEastmoneyKline(j: any): { name: string; bars: KBar[] } {
       volume: Number(volume),
     }
   })
-  return { name: String(d.name ?? '').trim(), bars }
+  return { name: String(d.name ?? '').trim(), bars: normalizeBars(bars) }
 }
 
 function pickTencentKline(j: any, symbol: string): { name: string; bars: KBar[] } {
@@ -285,17 +317,17 @@ function pickTencentKline(j: any, symbol: string): { name: string; bars: KBar[] 
     low: Number(r[4]),
     volume: Number(r[5]),
   }))
-  return { name: '', bars }
+  return { name: '', bars: normalizeBars(bars) }
 }
 
 /* ------------------------------ 统计计算 ------------------------------ */
 export function computeStats(bars: KBar[], price: number, prevClose: number) {
-  const closes = bars.map((b) => b.close).filter((c) => Number.isFinite(c) && c > 0)
+  const sorted = normalizeBars(bars)
   const returns: { date: string; ret: number }[] = []
-  for (let i = 1; i < bars.length; i++) {
-    const a = bars[i - 1].close
-    const b = bars[i].close
-    if (a > 0 && b > 0) returns.push({ date: bars[i].date, ret: b / a - 1 })
+  for (let i = 1; i < sorted.length; i++) {
+    const a = sorted[i - 1].close
+    const b = sorted[i].close
+    if (a > 0 && b > 0) returns.push({ date: sorted[i].date, ret: b / a - 1 })
   }
 
   // 年化波动率：近 250 个交易日日收益标准差 × √252
@@ -304,9 +336,23 @@ export function computeStats(bars: KBar[], price: number, prevClose: number) {
   const variance = last.reduce((s, v) => s + (v - mean) ** 2, 0) / Math.max(1, last.length - 1)
   const vol1y = Math.sqrt(Math.max(0, variance)) * Math.sqrt(252)
 
-  const cur = Number.isFinite(price) && price > 0 ? price : closes[closes.length - 1] || prevClose
+  // 复权断层 / 数据错行会让单日涨跌超过 28%（ETF 有涨跌停，真实波动不可能到这），
+  // 这类日期的收盘价不参与分位统计，避免把整段历史算歪。
+  const dirty = new Set<number>()
+  for (let i = 1; i < sorted.length; i++) {
+    const r = sorted[i].close / sorted[i - 1].close - 1
+    if (Math.abs(r) > 0.28) dirty.add(i)
+  }
+  const cleanCloses = sorted
+    .map((b, i) => (dirty.has(i) ? NaN : b.close))
+    .filter((c) => Number.isFinite(c) && c > 0)
+
+  const cur =
+    Number.isFinite(price) && price > 0 ? price : cleanCloses[cleanCloses.length - 1] || prevClose
+
+  /** 历史收盘价中 ≤ 当前价的天数占比（0=历史最低附近，100=历史最高附近） */
   const rank = (window: number) => {
-    const arr = closes.slice(-window)
+    const arr = window > 0 ? cleanCloses.slice(-window) : cleanCloses
     if (!arr.length) return 50
     const below = arr.filter((c) => c <= cur).length
     return Number(((below / arr.length) * 100).toFixed(1))
@@ -317,6 +363,10 @@ export function computeStats(bars: KBar[], price: number, prevClose: number) {
     vol1y: Number(vol1y.toFixed(4)),
     pct1y: rank(250),
     pct3y: rank(750),
+    pctAll: rank(0),
+    sampleDays: cleanCloses.length,
+    firstDate: sorted[0]?.date ?? '',
+    listedShort: cleanCloses.length < 750,
   }
 }
 
@@ -347,7 +397,7 @@ export async function fetchEtfSeries(input: string): Promise<SeriesData> {
     errors.push(`行情直连: ${e?.message ?? e}`)
   }
   try {
-    const j = await fetchJson(`${EM_KLINE(secid, 750)}`, 15000)
+    const j = await fetchJson(`${EM_KLINE(secid, 1250)}`, 15000)
     const r = pickEastmoneyKline(j)
     bars = r.bars
     if (!name) name = r.name
@@ -358,7 +408,7 @@ export async function fetchEtfSeries(input: string): Promise<SeriesData> {
   /* 2) JSONP 兜底（无 CORS 场景） */
   if (!bars.length) {
     try {
-      const j = await jsonp(EM_KLINE(secid, 750))
+      const j = await jsonp(EM_KLINE(secid, 1250))
       const r = pickEastmoneyKline(j)
       bars = r.bars
       name = name || r.name
@@ -403,7 +453,7 @@ export async function fetchEtfSeries(input: string): Promise<SeriesData> {
   if (!bars.length || !quote) {
     try {
       if (!bars.length) {
-        const r = await viaProxy(EM_KLINE(secid, 750), (j) => pickEastmoneyKline(j))
+        const r = await viaProxy(EM_KLINE(secid, 1250), (j) => pickEastmoneyKline(j))
         bars = r.bars
         name = name || r.name
         source = 'proxy'
@@ -425,6 +475,7 @@ export async function fetchEtfSeries(input: string): Promise<SeriesData> {
   const price = quote?.price ?? lastClose
   const prevClose = quote?.prevClose ?? bars[bars.length - 2]?.close ?? lastClose
   const stats = computeStats(bars, price, prevClose)
+  bars = normalizeBars(bars)
 
   return {
     code,
@@ -434,6 +485,10 @@ export async function fetchEtfSeries(input: string): Promise<SeriesData> {
     vol1y: stats.vol1y,
     pct1y: stats.pct1y,
     pct3y: stats.pct3y,
+    pctAll: stats.pctAll,
+    sampleDays: stats.sampleDays,
+    firstDate: stats.firstDate,
+    listedShort: stats.listedShort,
     price,
     prevClose,
     source,
