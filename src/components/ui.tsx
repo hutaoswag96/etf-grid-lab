@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Info } from 'lucide-react'
 
 /* ------------------------------- Card ------------------------------- */
@@ -94,7 +95,7 @@ export function Segmented<T extends string>({
 }) {
   return (
     <div
-      className="inline-flex items-center p-[2px] rounded-[7px] gap-[2px]"
+      className="inline-flex flex-nowrap items-center p-[2px] rounded-[7px] gap-[2px] max-w-full"
       style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
     >
       {options.map((o) => {
@@ -103,8 +104,8 @@ export function Segmented<T extends string>({
           <button
             key={o.value}
             onClick={() => onChange(o.value)}
-            className={`flex items-center gap-1 rounded-[5px] transition-all ${
-              size === 'sm' ? 'h-[24px] px-2 text-[11.5px]' : 'h-[28px] px-3 text-[12px]'
+            className={`flex items-center gap-1 rounded-[5px] transition-all whitespace-nowrap shrink-0 ${
+              size === 'sm' ? 'h-[24px] px-2.5 text-[11.5px]' : 'h-[28px] px-3.5 text-[12px]'
             }`}
             style={{
               background: active ? 'var(--card)' : 'transparent',
@@ -290,7 +291,7 @@ export function Modal({
   }, [open, onClose])
 
   if (!open) return null
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ background: 'rgba(2,6,23,0.45)' }}
@@ -320,7 +321,8 @@ export function Modal({
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }
 
@@ -333,14 +335,17 @@ export function useToast() {
     if (timer.current) window.clearTimeout(timer.current)
     timer.current = window.setTimeout(() => setMsg(null), 2200)
   }
-  const node = msg ? (
-    <div
-      className="fixed left-1/2 -translate-x-1/2 bottom-8 z-[60] animate-in flex items-center gap-2 px-3 py-2 rounded-lg text-[12px] font-medium"
-      style={{ background: 'var(--text)', color: 'var(--bg)' }}
-    >
-      <Check size={13} /> {msg}
-    </div>
-  ) : null
+  const node = msg
+    ? createPortal(
+        <div
+          className="fixed left-1/2 -translate-x-1/2 bottom-8 z-[60] flex items-center gap-2 px-3 py-2 rounded-lg text-[12px] font-medium"
+          style={{ background: 'var(--text)', color: 'var(--bg)' }}
+        >
+          <Check size={13} /> {msg}
+        </div>,
+        document.body,
+      )
+    : null
   return { show, node }
 }
 

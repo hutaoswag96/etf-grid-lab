@@ -187,10 +187,10 @@ export default function LedgerPage() {
                   </td>
                   <td className="num">{t.price.toFixed(3)}</td>
                   <td className="num">{t.shares.toLocaleString()}</td>
-                  <td className="num">¥{money(t.amount, 0)}</td>
+                  <td className="num">¥{money(t.amount, 2)}</td>
                   <td className="num muted">{t.fee.toFixed(2)}</td>
                   <td className="num" style={{ color: t.delta > 0 ? 'var(--cash)' : t.delta < 0 ? 'var(--muted)' : 'var(--muted)' }}>
-                    {t.net === 'base' ? '—' : `${t.delta >= 0 ? '+' : '−'}¥${money(Math.abs(t.delta), 0)}`}
+                    {t.net === 'base' ? '—' : `${t.delta >= 0 ? '+' : '−'}¥${money(Math.abs(t.delta), 2)}`}
                   </td>
                   <td>
                     <button className="btn btn-ghost h-5 px-1" onClick={() => deleteTrade(t.id)}>
@@ -323,7 +323,7 @@ export default function LedgerPage() {
                 <div key={x.l} className="px-2 py-1.5 rounded-[6px]" style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}>
                   <div className="text-[10px] muted">{x.l}</div>
                   <div className="text-[13px] font-semibold num" style={{ color: x.c }}>
-                    {x.v >= 0 ? '+' : '−'}¥{money(Math.abs(x.v), 0)}
+                    {x.v >= 0 ? '+' : '−'}¥{money(Math.abs(x.v), 2)}
                   </div>
                 </div>
               ))}

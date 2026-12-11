@@ -95,6 +95,12 @@ export default function ChartPage() {
       for (let i = 0; i < dates.length; i++) if (dates[i] <= d) lo = i
       return lo
     }
+    const allGridPrices = [...gridLinesSmall, ...gridLinesLarge]
+    const lows = bars.map((b) => b.low)
+    const highs = bars.map((b) => b.high)
+    const yMin = Math.min(...lows, ...allGridPrices, meta?.refPrice ?? 0)
+    const yMax = Math.max(...highs, ...allGridPrices, meta?.refPrice ?? 0)
+
     const myTrades = trades.filter((t) => t.code === (meta?.code || ''))
     const buys = myTrades.filter((t) => t.side === 'buy').map((t) => [idxOf(t.time), t.price])
     const sells = myTrades.filter((t) => t.side === 'sell').map((t) => [idxOf(t.time), t.price])
@@ -107,17 +113,22 @@ export default function ChartPage() {
         label: {
           show: i === 0 || i === data.length - 1,
           formatter: `${tag} ${p.toFixed(3)}`,
-          position: 'insideEndTop' as const,
+          // 贴右侧留白区（坐标轴外侧），避免压住最新 K 线与 B/S 气泡
+          position: 'end' as const,
+          distance: 2,
+          align: 'left' as const,
+          verticalAlign: 'middle' as const,
           color,
           fontSize: 9,
+          fontWeight: 600,
           backgroundColor: pal.card,
-          padding: [1, 2] as [number, number],
+          padding: [1, 3] as [number, number],
         },
       }))
 
     return {
       animation: false,
-      grid: { left: 6, right: 64, top: 30, bottom: 52, containLabel: true },
+      grid: { left: 6, right: 92, top: 30, bottom: 52, containLabel: true },
       tooltip: {
         trigger: 'axis',
         axisPointer: { type: 'cross', label: { backgroundColor: pal.muted } },
@@ -149,8 +160,9 @@ export default function ChartPage() {
         },
       },
       yAxis: {
-        scale: true,
         position: 'right',
+        min: Number((yMin * 0.992).toFixed(3)),
+        max: Number((yMax * 1.008).toFixed(3)),
         splitLine: { lineStyle: { color: pal.gridLine } },
         axisLabel: { color: pal.axisLabel, fontSize: 10, formatter: (v: number) => v.toFixed(3) },
       },

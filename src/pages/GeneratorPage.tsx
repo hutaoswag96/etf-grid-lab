@@ -22,8 +22,9 @@ import { Chart } from '../components/Chart'
 import { ETF_MAP } from '../lib/demoData'
 import { computeBasePct, defaultGridParams, money, pct, commissionLabel, round2, round4, clamp } from '../lib/fee'
 import { buildDrawdownCurve, computeEtfPlan, correlationWarnings, CORR_ALERT } from '../lib/engine'
-import { corrOf } from '../lib/demoData'
+import { corrOf, customCorrPairs, getCorrOverride, isCorrApprox } from '../lib/demoData'
 import type { Palette } from '../lib/theme'
+import { AddEtfModal } from '../components/AddEtfModal'
 
 /* ---------------------------- 相关性热力条 ---------------------------- */
 function CorrHeat() {
@@ -77,9 +78,13 @@ function CorrHeat() {
                       fontSize: 10,
                       fontWeight: 600,
                     }}
-                    title={`${r} × ${c} = ${v.toFixed(2)}`}
+                    title={
+                      isCorrApprox(r, c)
+                        ? `${r} × ${c} = ${v.toFixed(2)}（按资产类别兜底）`
+                        : `${r} × ${c} = ${v.toFixed(2)}`
+                    }
                   >
-                    {v.toFixed(2)}
+                    {isCorrApprox(r, c) ? `≈${v.toFixed(2)}` : v.toFixed(2)}
                   </div>
                 </div>
               )
@@ -99,6 +104,7 @@ function CorrHeat() {
           <i className="w-2.5 h-2.5 rounded-[2px] inline-block" style={{ background: 'rgba(16,185,129,0.6)' }} />{' '}
           &lt;0.15 低相关互补
         </span>
+        <span className="flex items-center gap-1">≈ 无历史数据，按资产类别兜底</span>
       </div>
     </div>
   )
@@ -287,18 +293,24 @@ export default function GeneratorPage() {
     ui,
     setUi,
     pal,
+    editEtf,
+    setCorr,
   } = useStore()
   const toast = useToast()
-  const [showAdd, setShowAdd] = useState(false)
+  const [addOpen, setAddOpen] = useState(false)
+  const [editCode, setEditCode] = useState<string | null>(null)
+  const [priceEdit, setPriceEdit] = useState<string | null>(null)
+  const [priceDraft, setPriceDraft] = useState('')
 
   const activeCode = ui.activeCode
   const activeComp = portfolio.etfs.find((e) => e.code === activeCode) || portfolio.etfs[0]
   const activePlan = strategy.plans.find((p) => p.code === (activeComp?.code || activeCode))
   const meta = activeComp?.meta
 
+  // portfolio 随 metaTick 变化，保证手动改相关性后预警立即重算
   const warnings = useMemo(
     () => correlationWarnings(strategy.plans.filter((p) => p.enabled).map((p) => p.code)),
-    [strategy.plans],
+    [strategy.plans, portfolio],
   )
 
   /* 保守 / 激进 两套测算（基于同一预算） */
@@ -443,6 +455,20 @@ export default function GeneratorPage() {
     <div className="space-y-4">
       {toast.node}
 
+      <AddEtfModal
+        open={addOpen}
+        editCode={editCode}
+        onClose={() => setAddOpen(false)}
+        onAdded={(code) => {
+          setUi({ activeCode: code })
+          toast.show(`已加入 ${ETF_MAP[code]?.shortName ?? code}`)
+        }}
+        onEdit={(code) => {
+          setEditCode(code)
+          setAddOpen(true)
+        }}
+      />
+
       {/* ===== 全局设置栏 ===== */}
       <Card>
         <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3 items-end">
@@ -572,7 +598,13 @@ export default function GeneratorPage() {
                 <button className="btn h-7" onClick={() => loadTemplate()}>
                   <Sparkles size={12} /> 低相关经典模板
                 </button>
-                <button className="btn btn-primary h-7" onClick={() => setShowAdd((v) => !v)}>
+                <button
+                  className="btn btn-primary h-7"
+                  onClick={() => {
+                    setEditCode(null)
+                    setAddOpen(true)
+                  }}
+                >
                   <Plus size={12} /> 添加标的
                 </button>
               </>
@@ -611,7 +643,36 @@ export default function GeneratorPage() {
                     </div>
                   </div>
                   <div className="w-[58px] sm:w-[74px] shrink-0 text-right">
-                    <div className="text-[11px] num font-semibold">{m?.refPrice.toFixed(3)}</div>
+                    {priceEdit === p.code ? (
+                      <input
+                        className="input h-[20px] px-1 text-[11px] num text-right"
+                        autoFocus
+                        value={priceDraft}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setPriceDraft(e.target.value)}
+                        onBlur={() => {
+                          const v = Number(priceDraft)
+                          if (Number.isFinite(v) && v > 0) editEtf(p.code, { refPrice: v })
+                          setPriceEdit(null)
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+                          if (e.key === 'Escape') setPriceEdit(null)
+                        }}
+                      />
+                    ) : (
+                      <div
+                        className="text-[11px] num font-semibold underline decoration-dotted decoration-[var(--border)] underline-offset-2 cursor-text"
+                        title="点击修改现价（自动重建 K 线）"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setPriceEdit(p.code)
+                          setPriceDraft(String(m?.refPrice ?? 0))
+                        }}
+                      >
+                        {m?.refPrice.toFixed(3)}
+                      </div>
+                    )}
                     <div
                       className="text-[10px] num"
                       style={{
@@ -659,43 +720,64 @@ export default function GeneratorPage() {
             {!strategy.plans.length && <div className="text-[11px] muted py-4">尚未添加标的</div>}
           </div>
 
-          {showAdd && (
-            <div className="mt-2.5 p-2 rounded-[7px] animate-in" style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}>
-              <div className="text-[10.5px] muted mb-1.5">可添加标的（内置 5 只跨资产 ETF）</div>
-              <div className="flex flex-wrap gap-1.5">
-                {addable.map((c) => (
-                  <button
-                    key={c}
-                    className="btn h-6 text-[11px]"
-                    onClick={() => {
-                      const conflicts = strategy.plans
-                        .filter((p) => p.enabled)
-                        .map((p) => ({ code: p.code, corr: corrOf(p.code, c) }))
-                        .filter((x) => x.corr > CORR_ALERT)
-                      addEtf(c, 20)
-                      setUi({ activeCode: c })
-                      if (conflicts.length) {
-                        const worst = conflicts.sort((a, b) => b.corr - a.corr)[0]
-                        toast.show(
-                          `已添加，但与 ${worst.code} 相关性 ${worst.corr.toFixed(2)}：同向重合，共用池易同时被抽血`,
-                        )
-                      } else {
-                        toast.show(`已添加 ${ETF_MAP[c].shortName}`)
-                      }
-                    }}
-                  >
-                    <Plus size={10} /> {c} {ETF_MAP[c].shortName}
-                  </button>
-                ))}
-                {!addable.length && <span className="text-[11px] muted">已全部添加</span>}
-              </div>
-            </div>
-          )}
-
           <div className="mt-3 pt-3" style={{ borderTop: '1px solid var(--border)' }}>
             <div className="text-[11px] muted mb-1.5">相关性矩阵（日收益，近 1 年）</div>
             <CorrHeat />
           </div>
+
+          {/* 自定义标的相关性微调 */}
+          {customCorrPairs().length > 0 && (
+            <div className="mt-3 pt-3" style={{ borderTop: '1px solid var(--border)' }}>
+              <div className="flex items-center justify-between mb-1.5">
+                <div className="text-[11px] muted">
+                  相关性微调（自定义标的 · 默认按资产类别兜底，可手动覆盖）
+                </div>
+                <span className="text-[10px] muted">-1 ~ +1</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {customCorrPairs()
+                  .filter((pr) => strategy.plans.some((p) => p.code === pr.b) || strategy.plans.some((p) => p.code === pr.a))
+                  .filter((pr) => strategy.plans.some((p) => p.code === pr.b))
+                  .slice(0, 8)
+                  .map((pr) => {
+                    const ov = getCorrOverride(pr.a, pr.b)
+                    const approx = isCorrApprox(pr.a, pr.b)
+                    return (
+                      <div
+                        key={`${pr.a}-${pr.b}`}
+                        className="flex items-center gap-1.5 px-2 py-1 rounded-[6px]"
+                        style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+                      >
+                        <span className="text-[10.5px] truncate flex-1 min-w-0">
+                          <span className="mono">{pr.a}</span>
+                          <span className="muted"> × </span>
+                          <span className="mono">{pr.b}</span>
+                          {approx && <span className="muted"> (类别兜底)</span>}
+                        </span>
+                        <input
+                          type="number"
+                          className="input h-[22px] px-1 w-[54px] text-[11px] num text-right"
+                          step={0.05}
+                          min={-1}
+                          max={1}
+                          value={Number(pr.corr.toFixed(2))}
+                          onChange={(e) => setCorr(pr.a, pr.b, Number(e.target.value))}
+                        />
+                        {ov !== undefined && (
+                          <button
+                            className="btn btn-ghost h-5 px-1 text-[10px]"
+                            onClick={() => setCorr(pr.a, pr.b, null)}
+                            title="恢复按类别兜底"
+                          >
+                            重置
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })}
+              </div>
+            </div>
+          )}
         </Card>
 
         <div className="space-y-3">

@@ -11,6 +11,15 @@ export type Side = 'buy' | 'sell'
 export type ColorScheme = 'cn' | 'us'
 export type Theme = 'light' | 'dark'
 
+/** 资产类别：决定默认波动率与相关性兜底规则 */
+export type EtfCategory =
+  | '高波科技'
+  | '成长宽基'
+  | '中盘宽基'
+  | '红利价值'
+  | '商品避险'
+  | '债券'
+
 /** ETF 静态档案（对应表 etf_meta） */
 export interface EtfMeta {
   code: string
@@ -25,11 +34,13 @@ export interface EtfMeta {
   percentile: number
   /** 年化波动率（0-1） */
   annualVol: number
-  category: string
+  category: EtfCategory
   /** 跟踪指数名 */
   indexName: string
   /** 每手份数：A股 100，港股 ETF 亦按 100 演示 */
   lotSize: number
+  /** 用户自定义新增（非内置演示标的） */
+  custom?: boolean
 }
 
 /** 费率配置（对应表 fee_config） */

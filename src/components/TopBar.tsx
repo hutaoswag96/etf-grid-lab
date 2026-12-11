@@ -67,7 +67,7 @@ export function KpiCards() {
   const cards = [
     {
       label: strategy.capitalMode === 'shared' ? '共用池剩余可用现金' : '独立池剩余可用现金',
-      value: `¥${money(kpi.poolAvailable, 0)}`,
+      value: `¥${money(kpi.poolAvailable, 2)}`,
       color: 'var(--cash)',
       sub: `${strategy.capitalMode === 'shared' ? '池总量' : '各池合计'} ¥${money(pool.poolTotal, 0)} · 占用 ${(
         kpi.poolUsage * 100
@@ -77,7 +77,7 @@ export function KpiCards() {
     },
     {
       label: '累计已实现网格利润',
-      value: `${profitUp ? '+' : '−'}¥${money(Math.abs(profit), 0)}`,
+      value: `${profitUp ? '+' : '−'}¥${money(Math.abs(profit), 2)}`,
       color: profitUp ? 'var(--up)' : 'var(--down)',
       sub: `已完成 ${matched.matches.length} 对 · 未平 ${matched.openLots.length} 批`,
       bar: null as number | null,
@@ -91,9 +91,9 @@ export function KpiCards() {
     },
     {
       label: '当前综合持仓成本',
-      value: `¥${money(kpi.openCost, 0)}`,
+      value: `¥${money(kpi.openCost, 2)}`,
       color: 'var(--base)',
-      sub: `市值 ¥${money(kpi.openMarketValue, 0)} · 浮盈 ${kpi.openPnl >= 0 ? '+' : '−'}¥${money(Math.abs(kpi.openPnl), 0)}`,
+      sub: `市值 ¥${money(kpi.openMarketValue, 2)} · 浮盈 ${kpi.openPnl >= 0 ? '+' : '−'}¥${money(Math.abs(kpi.openPnl), 2)}`,
       bar: null as number | null,
     },
   ]

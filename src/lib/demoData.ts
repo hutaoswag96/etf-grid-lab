@@ -1,104 +1,29 @@
-import type { CorrelationMatrix, EtfMeta, KBar } from '../types'
+import type { EtfMeta, KBar } from '../types'
+import { ETF_MAP } from './etfRegistry'
 
-/* ------------------------------- 演示标的池 ------------------------------- */
-export const DEMO_ETFS: EtfMeta[] = [
-  {
-    code: '513180',
-    name: '华夏恒生科技ETF(QDII)',
-    shortName: '恒生科技ETF',
-    market: 'HK',
-    settlement: 'T+0',
-    refPrice: 0.46,
-    percentile: 2.3,
-    annualVol: 0.32,
-    category: '高波科技',
-    indexName: '恒生科技指数',
-    lotSize: 100,
-  },
-  {
-    code: '159915',
-    name: '易方达创业板ETF',
-    shortName: '创业板ETF',
-    market: 'A',
-    settlement: 'T+1',
-    refPrice: 2.3,
-    percentile: 3.0,
-    annualVol: 0.26,
-    category: '成长宽基',
-    indexName: '创业板指',
-    lotSize: 100,
-  },
-  {
-    code: '510500',
-    name: '南方中证500ETF',
-    shortName: '中证500ETF',
-    market: 'A',
-    settlement: 'T+1',
-    refPrice: 6.54,
-    percentile: 34,
-    annualVol: 0.21,
-    category: '中盘宽基',
-    indexName: '中证500',
-    lotSize: 100,
-  },
-  {
-    code: '510880',
-    name: '华泰柏瑞上证红利ETF',
-    shortName: '上证红利ETF',
-    market: 'A',
-    settlement: 'T+1',
-    refPrice: 3.43,
-    percentile: 75,
-    annualVol: 0.14,
-    category: '高股息价值',
-    indexName: '上证红利指数',
-    lotSize: 100,
-  },
-  {
-    code: '518880',
-    name: '华安黄金ETF',
-    shortName: '黄金ETF',
-    market: 'A',
-    settlement: 'T+0',
-    refPrice: 5.85,
-    percentile: 80,
-    annualVol: 0.15,
-    category: '商品避险',
-    indexName: '上海金 Au99.99',
-    lotSize: 100,
-  },
-]
-
-export const ETF_MAP: Record<string, EtfMeta> = Object.fromEntries(DEMO_ETFS.map((e) => [e.code, e]))
-
-/* ------------------------------ 相关系数矩阵 ------------------------------ */
-/** 顺序：513180, 159915, 510500, 510880, 518880 */
-const CORR_ROWS: number[][] = [
-  /* 513180 */ [1.0, 0.72, 0.62, 0.15, -0.12],
-  /* 159915 */ [0.72, 1.0, 0.78, 0.21, -0.06],
-  /* 510500 */ [0.62, 0.78, 1.0, 0.42, 0.08],
-  /* 510880 */ [0.15, 0.21, 0.42, 1.0, 0.05],
-  /* 518880 */ [-0.12, -0.06, 0.08, 0.05, 1.0],
-]
-
-export const CORRELATION: CorrelationMatrix = (() => {
-  const m: CorrelationMatrix = {}
-  DEMO_ETFS.forEach((a, i) => {
-    m[a.code] = {}
-    DEMO_ETFS.forEach((b, j) => {
-      m[a.code][b.code] = CORR_ROWS[i][j]
-    })
-  })
-  return m
-})()
-
-export const corrOf = (a: string, b: string): number => {
-  if (a === b) return 1
-  return CORRELATION[a]?.[b] ?? 0
-}
-
-/** 低相关互补经典模板：恒生科技 + 上证红利 + 黄金 */
-export const CLASSIC_TEMPLATE = ['513180', '510880', '518880']
+/* 元数据与相关性已迁至 etfRegistry，这里保留同名导出以兼容既有引用 */
+export {
+  ETF_MAP,
+  DEMO_ETFS,
+  BUILTIN_ETFS,
+  CORRELATION,
+  corrOf,
+  CLASSIC_TEMPLATE,
+  CATEGORIES,
+  CATEGORY_VOL,
+  categoryCorr,
+  getMeta,
+  isCustom,
+  listCustom,
+  registerEtf,
+  updateEtfMeta,
+  removeCustomEtf,
+  isCorrApprox,
+  getCorrOverride,
+  setCorrOverride,
+  customCorrPairs,
+  subscribeMeta,
+} from './etfRegistry'
 
 /* --------------------------- 演示 K 线（确定性生成） --------------------------- */
 function mulberry32(seed: number) {
@@ -135,8 +60,7 @@ function gauss(rnd: () => number) {
  */
 export function generateKline(meta: EtfMeta, days = 250): KBar[] {
   const rnd = mulberry32(hashCode(meta.code) ^ 0x9e3779b9)
-  const sigma = meta.annualVol / Math.sqrt(252)
-  // 分位 → 漂移（保证视觉上与百分位一致）
+  const sigma = Math.max(0.02, meta.annualVol) / Math.sqrt(252)
   const p = meta.percentile / 100
   const drift = (0.5 - p) * sigma * 0.16
 
@@ -146,18 +70,19 @@ export function generateKline(meta: EtfMeta, days = 250): KBar[] {
     logp += drift + gauss(rnd) * sigma
     closes.push(logp)
   }
-  // 平移到末值 = 0，再映射为价格
   const last = closes[closes.length - 1]
   const shifted = closes.map((c) => Math.exp(c - last))
   const scale = meta.refPrice
 
-  // 交易日日期序列（跳过周末，含今天）
   const dates: string[] = []
   const d = new Date()
   d.setHours(0, 0, 0, 0)
   while (dates.length < days) {
     const wd = d.getDay()
-    if (wd !== 0 && wd !== 6) dates.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`)
+    if (wd !== 0 && wd !== 6)
+      dates.push(
+        `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`,
+      )
     d.setDate(d.getDate() - 1)
   }
   dates.reverse()
@@ -179,7 +104,6 @@ export function generateKline(meta: EtfMeta, days = 250): KBar[] {
     })
     prevClose = close
   }
-  // 严格对齐参考价
   const fix = meta.refPrice / bars[bars.length - 1].close
   return bars.map((b) => ({
     ...b,
@@ -190,21 +114,27 @@ export function generateKline(meta: EtfMeta, days = 250): KBar[] {
   }))
 }
 
-const klineCache = new Map<string, KBar[]>()
-export function klineOf(code: string): KBar[] {
-  if (!klineCache.has(code)) {
-    const meta = ETF_MAP[code]
-    if (!meta) return []
-    klineCache.set(code, generateKline(meta))
-  }
-  return klineCache.get(code)!
+const klineCache = new Map<string, { price: number; vol: number; bars: KBar[] }>()
+
+export function invalidateKline(code?: string) {
+  if (code) klineCache.delete(code)
+  else klineCache.clear()
 }
 
-/** 演示用：近 60 日涨跌幅（用于 KPI 卡） */
+export function klineOf(code: string): KBar[] {
+  const meta = ETF_MAP[code]
+  if (!meta) return []
+  const hit = klineCache.get(code)
+  // 现价或波动率变更后自动重建，保证 K 线末根与最新参考价一致
+  if (hit && hit.price === meta.refPrice && hit.vol === meta.annualVol) return hit.bars
+  const bars = generateKline(meta)
+  klineCache.set(code, { price: meta.refPrice, vol: meta.annualVol, bars })
+  return bars
+}
+
+/** 近 20 日涨跌幅（用于 KPI / 列表展示） */
 export function recentChange(code: string): number {
   const k = klineOf(code)
   if (k.length < 21) return 0
-  const a = k[k.length - 21].close
-  const b = k[k.length - 1].close
-  return (b - a) / a
+  return (k[k.length - 1].close - k[k.length - 21].close) / k[k.length - 21].close
 }

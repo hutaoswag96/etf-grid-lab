@@ -1,0 +1,283 @@
+import type { CorrelationMatrix, EtfCategory, EtfMeta } from '../types'
+
+/* ============================================================================
+ * ETF 元数据注册中心
+ *  - 内置 5 只跨资产 ETF
+ *  - 用户自定义 ETF（持久化到 LocalStorage）
+ *  - 相关性：内置精确值 → 用户手动覆盖 → 按资产类别兜底
+ * ==========================================================================*/
+
+export const CATEGORIES: EtfCategory[] = ['高波科技', '成长宽基', '中盘宽基', '红利价值', '商品避险', '债券']
+
+/** 类别 → 默认年化波动率（自定义标的未填波动率时使用，保证 K 线形态合理） */
+export const CATEGORY_VOL: Record<EtfCategory, number> = {
+  高波科技: 0.32,
+  成长宽基: 0.26,
+  中盘宽基: 0.21,
+  红利价值: 0.14,
+  商品避险: 0.15,
+  债券: 0.05,
+}
+
+/** 权益类资产（用于相关性兜底的大类划分） */
+const EQUITY: EtfCategory[] = ['高波科技', '成长宽基', '中盘宽基', '红利价值']
+
+export const BUILTIN_ETFS: EtfMeta[] = [
+  {
+    code: '513180',
+    name: '华夏恒生科技ETF(QDII)',
+    shortName: '恒生科技ETF',
+    market: 'HK',
+    settlement: 'T+0',
+    refPrice: 0.46,
+    percentile: 2.3,
+    annualVol: 0.32,
+    category: '高波科技',
+    indexName: '恒生科技指数',
+    lotSize: 100,
+  },
+  {
+    code: '159915',
+    name: '易方达创业板ETF',
+    shortName: '创业板ETF',
+    market: 'A',
+    settlement: 'T+1',
+    refPrice: 2.3,
+    percentile: 3.0,
+    annualVol: 0.26,
+    category: '成长宽基',
+    indexName: '创业板指',
+    lotSize: 100,
+  },
+  {
+    code: '510500',
+    name: '南方中证500ETF',
+    shortName: '中证500ETF',
+    market: 'A',
+    settlement: 'T+1',
+    refPrice: 6.54,
+    percentile: 34,
+    annualVol: 0.21,
+    category: '中盘宽基',
+    indexName: '中证500',
+    lotSize: 100,
+  },
+  {
+    code: '510880',
+    name: '华泰柏瑞上证红利ETF',
+    shortName: '上证红利ETF',
+    market: 'A',
+    settlement: 'T+1',
+    refPrice: 3.43,
+    percentile: 75,
+    annualVol: 0.14,
+    category: '红利价值',
+    indexName: '上证红利指数',
+    lotSize: 100,
+  },
+  {
+    code: '518880',
+    name: '华安黄金ETF',
+    shortName: '黄金ETF',
+    market: 'A',
+    settlement: 'T+0',
+    refPrice: 5.85,
+    percentile: 80,
+    annualVol: 0.15,
+    category: '商品避险',
+    indexName: '上海金 Au99.99',
+    lotSize: 100,
+  },
+]
+
+/** 兼容旧命名 */
+export const DEMO_ETFS = BUILTIN_ETFS
+
+export const ETF_MAP: Record<string, EtfMeta> = Object.fromEntries(BUILTIN_ETFS.map((e) => [e.code, e]))
+
+/* ------------------------------ 内置相关性 ------------------------------ */
+/** 顺序：513180, 159915, 510500, 510880, 518880 */
+const CORR_ROWS: number[][] = [
+  [1.0, 0.72, 0.62, 0.15, -0.12],
+  [0.72, 1.0, 0.78, 0.21, -0.06],
+  [0.62, 0.78, 1.0, 0.42, 0.08],
+  [0.15, 0.21, 0.42, 1.0, 0.05],
+  [-0.12, -0.06, 0.08, 0.05, 1.0],
+]
+
+export const CORRELATION: CorrelationMatrix = (() => {
+  const m: CorrelationMatrix = {}
+  BUILTIN_ETFS.forEach((a, i) => {
+    m[a.code] = {}
+    BUILTIN_ETFS.forEach((b, j) => {
+      m[a.code][b.code] = CORR_ROWS[i][j]
+    })
+  })
+  return m
+})()
+
+/* --------------------------- 类别兜底相关性 --------------------------- */
+/**
+ * 同类别 0.75（触发同向提示）
+ * 不同权益大类 0.20
+ * 股票 vs 商品/债券 -0.10
+ * 商品 vs 债券 0.05
+ */
+export function categoryCorr(a: EtfCategory, b: EtfCategory): number {
+  if (a === b) return 0.75
+  const ea = EQUITY.includes(a)
+  const eb = EQUITY.includes(b)
+  if (ea && eb) return 0.2
+  if (ea !== eb) return -0.1
+  return 0.05
+}
+
+/* ------------------------------ 持久化 ------------------------------ */
+const K_CUSTOM = 'etf-grid-lab:custom-etfs:v1'
+const K_CORR = 'etf-grid-lab:corr-overrides:v1'
+const K_OVERRIDE = 'etf-grid-lab:etf-overrides:v1'
+
+const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`)
+
+let corrOverrides: Record<string, number> = {}
+let customEtfs: EtfMeta[] = []
+/** 内置标的被用户改过的字段（现价 / 分位等），重启后仍然生效 */
+let metaOverrides: Record<string, Partial<EtfMeta>> = {}
+
+function readJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key)
+    return raw ? (JSON.parse(raw) as T) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+function persist() {
+  try {
+    localStorage.setItem(K_CUSTOM, JSON.stringify(customEtfs))
+    localStorage.setItem(K_CORR, JSON.stringify(corrOverrides))
+    localStorage.setItem(K_OVERRIDE, JSON.stringify(metaOverrides))
+  } catch (e) {
+    console.warn('[etfRegistry] persist failed', e)
+  }
+}
+
+/* ------------------------------ 订阅 ------------------------------ */
+const listeners = new Set<() => void>()
+export function subscribeMeta(cb: () => void) {
+  listeners.add(cb)
+  return () => {
+    listeners.delete(cb)
+  }
+}
+function notify() {
+  listeners.forEach((l) => l())
+}
+
+/* ------------------------------ 初始化 ------------------------------ */
+function hydrate() {
+  customEtfs = readJson<EtfMeta[]>(K_CUSTOM, []).filter((m) => m && m.code)
+  customEtfs.forEach((m) => {
+    ETF_MAP[m.code] = { ...m, custom: true }
+  })
+  corrOverrides = readJson<Record<string, number>>(K_CORR, {})
+  metaOverrides = readJson<Record<string, Partial<EtfMeta>>>(K_OVERRIDE, {})
+  // 先把内置标的的覆盖字段合并进来，再合并自定义标的（自定义优先）
+  Object.entries(metaOverrides).forEach(([code, patch]) => {
+    const base = ETF_MAP[code]
+    if (base && !base.custom) Object.assign(base, patch)
+  })
+}
+hydrate()
+
+/* ------------------------------ API ------------------------------ */
+export const getMeta = (code: string): EtfMeta | undefined => ETF_MAP[code]
+
+export const isCustom = (code: string) => Boolean(ETF_MAP[code]?.custom)
+
+export function listCustom(): EtfMeta[] {
+  return customEtfs.map((m) => ETF_MAP[m.code]).filter(Boolean)
+}
+
+/** 新增自定义 ETF（同代码覆盖，返回最终 meta） */
+export function registerEtf(meta: EtfMeta): EtfMeta {
+  const finalMeta: EtfMeta = { ...meta, custom: true }
+  ETF_MAP[finalMeta.code] = finalMeta
+  const idx = customEtfs.findIndex((m) => m.code === finalMeta.code)
+  if (idx >= 0) customEtfs[idx] = finalMeta
+  else customEtfs.push(finalMeta)
+  persist()
+  notify()
+  return finalMeta
+}
+
+/** 更新任意标的字段（自定义标的会同步持久化，内置标的仅内存生效） */
+export function updateEtfMeta(code: string, patch: Partial<EtfMeta>) {
+  const m = ETF_MAP[code]
+  if (!m) return
+  Object.assign(m, patch)
+  if (m.custom) {
+    const idx = customEtfs.findIndex((x) => x.code === code)
+    if (idx >= 0) customEtfs[idx] = { ...m }
+  }
+  metaOverrides[code] = { ...(metaOverrides[code] || {}), ...patch }
+  persist()
+  notify()
+}
+
+export function removeCustomEtf(code: string) {
+  delete ETF_MAP[code]
+  customEtfs = customEtfs.filter((m) => m.code !== code)
+  delete metaOverrides[code]
+  persist()
+  notify()
+}
+
+/* ------------------------------ 相关性 ------------------------------ */
+export function corrOf(a: string, b: string): number {
+  if (a === b) return 1
+  const ov = corrOverrides[pairKey(a, b)]
+  if (typeof ov === 'number') return ov
+  const builtin = CORRELATION[a]?.[b]
+  if (typeof builtin === 'number') return builtin
+  const ma = ETF_MAP[a]
+  const mb = ETF_MAP[b]
+  if (!ma || !mb) return 0.2
+  return categoryCorr(ma.category, mb.category)
+}
+
+/** 该相关性是否来自「按类别兜底」而非精确历史值 */
+export function isCorrApprox(a: string, b: string): boolean {
+  if (a === b) return false
+  if (corrOverrides[pairKey(a, b)] !== undefined) return false
+  return typeof CORRELATION[a]?.[b] !== 'number'
+}
+
+export function getCorrOverride(a: string, b: string): number | undefined {
+  return corrOverrides[pairKey(a, b)]
+}
+
+export function setCorrOverride(a: string, b: string, value: number | null) {
+  const k = pairKey(a, b)
+  if (value === null || Number.isNaN(value)) delete corrOverrides[k]
+  else corrOverrides[k] = Math.max(-1, Math.min(1, value))
+  persist()
+  notify()
+}
+
+/** 低相关互补经典模板：恒生科技 + 上证红利 + 黄金 */
+export const CLASSIC_TEMPLATE = ['513180', '510880', '518880']
+
+/** 所有涉及自定义标的的相关性对（用于手动微调） */
+export function customCorrPairs(): { a: string; b: string; corr: number; approx: boolean }[] {
+  const codes = Object.keys(ETF_MAP)
+  const out: { a: string; b: string; corr: number; approx: boolean }[] = []
+  for (const cu of customEtfs) {
+    for (const other of codes) {
+      if (other === cu.code) continue
+      out.push({ a: cu.code, b: other, corr: corrOf(cu.code, other), approx: isCorrApprox(cu.code, other) })
+    }
+  }
+  return out
+}

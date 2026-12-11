@@ -1,6 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import type {
   ColorScheme,
+  EtfCategory,
+  EtfMeta,
   EtfPlan,
   RiskMode,
   Strategy,
@@ -12,10 +14,29 @@ import { computePool, matchTrades, type MatchResult } from './lib/trade'
 import { storage } from './lib/storage'
 import { defaultGridParams, computeBasePct, calcFee, round2 } from './lib/fee'
 import { palette, type Palette } from './lib/theme'
-import { CLASSIC_TEMPLATE, ETF_MAP } from './lib/demoData'
+import {
+  CLASSIC_TEMPLATE,
+  ETF_MAP,
+  CATEGORY_VOL,
+  registerEtf,
+  setCorrOverride,
+  subscribeMeta,
+  updateEtfMeta,
+  invalidateKline,
+} from './lib/demoData'
 import type { PoolSnapshot } from './types'
 
 export type PageKey = 'generator' | 'orders' | 'ledger' | 'chart'
+
+export interface CustomEtfInput {
+  code: string
+  name: string
+  settlement: 'T+0' | 'T+1'
+  refPrice: number
+  percentile: number
+  category: EtfCategory
+  annualVol?: number
+}
 
 interface UiState {
   theme: Theme
@@ -38,6 +59,9 @@ interface Store {
   updatePlan: (code: string, patch: Partial<EtfPlan>) => void
   applyRiskMode: (mode: RiskMode) => void
   addEtf: (code: string, weightPct?: number) => void
+  addCustomEtf: (input: CustomEtfInput) => string
+  editEtf: (code: string, patch: Partial<EtfMeta>) => void
+  setCorr: (a: string, b: string, value: number | null) => void
   removeEtf: (code: string) => void
   loadTemplate: () => void
   setUi: (patch: Partial<UiState>) => void
@@ -53,6 +77,9 @@ const Ctx = createContext<Store | null>(null)
 export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [strategy, setStrategyRaw] = useState<Strategy>(() => storage.loadStrategy())
   const [trades, setTrades] = useState<Trade[]>(() => storage.loadTrades())
+  // 自定义标的/相关性/现价变更时递增，驱动组合测算重算
+  const [metaTick, setMetaTick] = useState(0)
+  useEffect(() => subscribeMeta(() => setMetaTick((t) => t + 1)), [])
   const [ui, setUiRaw] = useState<UiState>(() =>
     storage.loadUi<UiState>({
       theme: 'dark',
@@ -76,7 +103,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [ui.theme, ui.scheme])
 
   /* ------------------------------ 派生计算 ------------------------------ */
-  const portfolio = useMemo(() => computePortfolio(strategy), [strategy])
+  // metaTick 参与依赖：自定义标的现价/分位/类别变更后需要重算底仓与网格
+  const portfolio = useMemo(() => computePortfolio(strategy), [strategy, metaTick])
   const cashByCode = useMemo(
     () => Object.fromEntries(portfolio.etfs.map((e) => [e.code, e.cashAmount])),
     [portfolio],
@@ -132,6 +160,49 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         plans: [...s.plans, makePlan(code, s.riskMode, weightPct)],
       }
     })
+  }, [])
+
+  /** 新增自定义 ETF：写入注册表 + 加入组合 */
+  const addCustomEtf = useCallback(
+    (input: CustomEtfInput) => {
+      const code = input.code.trim()
+      const shortName = input.name.trim() || code
+      registerEtf({
+        code,
+        name: shortName,
+        shortName,
+        market: /^513/.test(code) ? 'HK' : 'A',
+        settlement: input.settlement,
+        refPrice: Math.max(0.001, input.refPrice),
+        percentile: Math.min(100, Math.max(0, input.percentile)),
+        annualVol: input.annualVol ?? CATEGORY_VOL[input.category] ?? 0.2,
+        category: input.category,
+        indexName: shortName,
+        lotSize: 100,
+        custom: true,
+      })
+      invalidateKline(code)
+      setStrategyRaw((s) => {
+        if (s.plans.some((p) => p.code === code)) return s
+        return {
+          ...s,
+          updatedAt: new Date().toISOString(),
+          plans: [...s.plans, makePlan(code, s.riskMode, 20)],
+        }
+      })
+      return code
+    },
+    [],
+  )
+
+  /** 修改标的现价/分位等字段（持久化自定义标的） */
+  const editEtf = useCallback((code: string, patch: Partial<EtfMeta>) => {
+    updateEtfMeta(code, patch)
+    if (patch.refPrice !== undefined || patch.annualVol !== undefined) invalidateKline(code)
+  }, [])
+
+  const setCorr = useCallback((a: string, b: string, value: number | null) => {
+    setCorrOverride(a, b, value)
   }, [])
 
   const removeEtf = useCallback((code: string) => {
@@ -241,6 +312,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     updatePlan,
     applyRiskMode,
     addEtf,
+    addCustomEtf,
+    editEtf,
+    setCorr,
     removeEtf,
     loadTemplate,
     setUi,
