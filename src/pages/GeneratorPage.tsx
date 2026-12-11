@@ -1,7 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   AlertTriangle,
   ArrowRight,
+  CheckCircle2,
   RefreshCw,
   BadgeCheck,
   Check,
@@ -13,18 +15,20 @@ import {
   Shield,
   Sparkles,
   Trash2,
+  Undo2,
+  X,
   TrendingDown,
   Wallet,
   Zap,
 } from 'lucide-react'
 import { useStore } from '../store'
-import type { EtfComputation, RiskMode } from '../types'
-import { Card, NumberField, SectionHeader, Segmented, SliderRow, Toggle, useToast, Badge } from '../components/ui'
+import type { EtfComputation, EtfPlan, RiskMode } from '../types'
+import { Badge, Card, Modal, NumberField, SectionHeader, Segmented, SliderRow, Toggle, useToast } from '../components/ui'
 import { Chart } from '../components/Chart'
 import { ETF_MAP } from '../lib/demoData'
 import { computeBasePct, defaultGridParams, money, pct, commissionLabel, round2, round4, clamp } from '../lib/fee'
 import { buildDrawdownCurve, computeEtfPlan, correlationWarnings, CORR_ALERT } from '../lib/engine'
-import { corrOf, customCorrPairs, getCorrOverride, isCorrApprox } from '../lib/demoData'
+import { CLASSIC_TEMPLATE, corrOf, customCorrPairs, getCorrOverride, isCorrApprox } from '../lib/demoData'
 import type { Palette } from '../lib/theme'
 import { AddEtfModal } from '../components/AddEtfModal'
 
@@ -297,6 +301,7 @@ export default function GeneratorPage() {
     addEtf,
     removeEtf,
     loadTemplate,
+    restorePlans,
     ui,
     setUi,
     pal,
@@ -305,6 +310,43 @@ export default function GeneratorPage() {
     refreshQuotes,
   } = useStore()
   const toast = useToast()
+
+  /* ---------- 模板确认 + 5 秒撤销 ---------- */
+  const [tplAskOpen, setTplAskOpen] = useState(false)
+  const [undoSnap, setUndoSnap] = useState<{ plans: EtfPlan[]; name: string; msg: string } | null>(null)
+  const undoTimer = useRef<number | null>(null)
+
+  useEffect(() => () => {
+    if (undoTimer.current) window.clearTimeout(undoTimer.current)
+  }, [])
+
+  const startUndo = (plans: EtfPlan[], name: string, msg: string) => {
+    if (undoTimer.current) window.clearTimeout(undoTimer.current)
+    setUndoSnap({ plans, name, msg })
+    undoTimer.current = window.setTimeout(() => setUndoSnap(null), 5000)
+  }
+
+  const runTemplate = (mode: 'switch' | 'append') => {
+    const prev = loadTemplate(mode)
+    const customKept = prev.plans.filter((p) => !CLASSIC_TEMPLATE.includes(p.code)).length
+    startUndo(
+      prev.plans,
+      prev.name,
+      mode === 'switch'
+        ? `已勾选经典 3 标的${customKept ? `，保留 ${customKept} 只自选（未勾选）` : ''}`
+        : `已追加经典模板${customKept ? `，现有 ${customKept} 只不变` : ''}`,
+    )
+    setTplAskOpen(false)
+  }
+
+  const onTemplateClick = () => {
+    const hasOthers = strategy.plans.some((p) => !CLASSIC_TEMPLATE.includes(p.code))
+    if (!hasOthers) {
+      runTemplate('switch')
+      return
+    }
+    setTplAskOpen(true)
+  }
 
   const refreshAll = async () => {
     setRefreshing(true)
@@ -482,6 +524,98 @@ export default function GeneratorPage() {
         }}
       />
 
+      {/* ===== 经典模板：不直接清空用户标的 ===== */}
+      <Modal
+        open={tplAskOpen}
+        onClose={() => setTplAskOpen(false)}
+        width={520}
+        title="套用「低相关互补经典模板」"
+        footer={
+          <button className="btn" onClick={() => setTplAskOpen(false)}>
+            取消
+          </button>
+        }
+      >
+        <div className="text-[12px] leading-relaxed" style={{ color: 'var(--text)' }}>
+          当前组合里有{' '}
+          <b className="num">{strategy.plans.filter((p) => !CLASSIC_TEMPLATE.includes(p.code)).length}</b>{' '}
+          只自选标的（含你手动添加的 ETF）。模板只会调整勾选与权重，<b>不会删除</b>任何标的。请选择方式：
+        </div>
+        <div className="mt-3 space-y-2">
+          <button
+            className="w-full text-left p-2.5 rounded-[7px] transition-colors"
+            style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+            onClick={() => runTemplate('switch')}
+          >
+            <div className="text-[12px] font-semibold flex items-center gap-1.5">
+              <Check size={12} style={{ color: 'var(--base)' }} />
+              仅切换勾选经典 3 标的
+            </div>
+            <div className="text-[10.5px] muted mt-0.5 leading-relaxed">
+              恒生科技 / 上证红利 / 黄金 设为勾选并恢复模板权重（40/35/25）；你的自选标的留在列表里但<b>暂时取消勾选</b>，随时勾回即可，参数不会被改动。
+            </div>
+          </button>
+          <button
+            className="w-full text-left p-2.5 rounded-[7px] transition-colors"
+            style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+            onClick={() => runTemplate('append')}
+          >
+            <div className="text-[12px] font-semibold flex items-center gap-1.5">
+              <Plus size={12} style={{ color: 'var(--cash)' }} />
+              追加模板标的到当前组合
+            </div>
+            <div className="text-[10.5px] muted mt-0.5 leading-relaxed">
+              现有标的全部保留且保持勾选与权重不变，只把组合里缺少的模板标的补进来；相关性提醒会同步重算。
+            </div>
+          </button>
+        </div>
+      </Modal>
+
+      {/* ===== 撤销提示条（顶部通栏，5 秒） ===== */}
+      {undoSnap &&
+        createPortal(
+          <div
+            className="fixed z-[70] inset-x-0 top-0 animate-in"
+            style={{ background: 'var(--card)', borderBottom: '1px solid var(--border)', boxShadow: '0 2px 10px rgba(15,23,42,0.10)' }}
+          >
+            <div className="flex items-center gap-2 px-4 h-9 max-w-[1440px] mx-auto">
+              <CheckCircle2 size={14} style={{ color: 'var(--cash)', flexShrink: 0 }} />
+              <span className="text-[11.5px] font-semibold truncate" style={{ color: 'var(--text)' }}>
+                {undoSnap.msg}
+              </span>
+              <span className="text-[10.5px] muted shrink-0 hidden sm:inline">· 5 秒内可一键还原组合与权重</span>
+              <div className="ml-auto flex items-center gap-1.5 shrink-0">
+                <button
+                  className="btn h-6 px-2 text-[11px]"
+                  style={{ color: 'var(--base)' }}
+                  onClick={() => {
+                    if (undoTimer.current) window.clearTimeout(undoTimer.current)
+                    restorePlans(undoSnap.plans, undoSnap.name)
+                    setUndoSnap(null)
+                    toast.show('已恢复原组合与权重')
+                  }}
+                >
+                  <Undo2 size={11} /> 撤销
+                </button>
+                <button
+                  className="btn btn-ghost h-6 w-6 px-0 shrink-0"
+                  onClick={() => {
+                    if (undoTimer.current) window.clearTimeout(undoTimer.current)
+                    setUndoSnap(null)
+                  }}
+                  title="关闭"
+                >
+                  <X size={11} className="muted" />
+                </button>
+              </div>
+            </div>
+            <div style={{ height: 2, background: 'var(--border)' }}>
+              <div className="undo-countdown" style={{ height: 2, background: 'var(--cash)' }} />
+            </div>
+          </div>,
+          document.body,
+        )}
+
       {/* ===== 全局设置栏 ===== */}
       <Card>
         <div className="grid grid-cols-2 lg:grid-cols-[1fr_1.4fr_1fr_1fr] xl:grid-cols-[1fr_1.3fr_1fr_1fr_1fr] gap-3 items-end">
@@ -608,7 +742,7 @@ export default function GeneratorPage() {
             icon={<Grid2x2 size={14} />}
             right={
               <>
-                <button className="btn h-7" onClick={() => loadTemplate()}>
+                <button className="btn h-7" onClick={onTemplateClick} title="套用低相关互补经典模板（不会直接删除你的自选标的）">
                   <Sparkles size={12} /> 低相关经典模板
                 </button>
                 <button className="btn h-7" onClick={refreshAll} title="重新抓取组合内全部标的的真实行情">
@@ -639,6 +773,8 @@ export default function GeneratorPage() {
                   style={{
                     background: active ? 'var(--hover)' : 'transparent',
                     border: `1px solid ${active ? 'var(--border)' : 'transparent'}`,
+                    // 未勾选的标的保留在列表里但淡显，提示不参与预算测算
+                    opacity: p.enabled ? 1 : 0.52,
                   }}
                   onClick={() => setUi({ activeCode: p.code })}
                 >
@@ -752,6 +888,12 @@ export default function GeneratorPage() {
               )
             })}
             {!strategy.plans.length && <div className="text-[11px] muted py-4">尚未添加标的</div>}
+            {strategy.plans.some((p) => !p.enabled) && (
+              <div className="text-[10px] muted mt-2 flex items-center gap-1">
+                <Info size={10} />
+                {strategy.plans.filter((p) => !p.enabled).length} 只未勾选：保留在你的列表里，但不参与预算测算与网格；勾选即恢复。
+              </div>
+            )}
           </div>
 
           <div className="mt-3 pt-3" style={{ borderTop: '1px solid var(--border)' }}>

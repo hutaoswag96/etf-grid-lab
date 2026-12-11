@@ -70,7 +70,10 @@ interface Store {
   refreshQuotes: (codes?: string[]) => Promise<{ ok: number; fail: number }>
   setCorr: (a: string, b: string, value: number | null) => void
   removeEtf: (code: string) => void
-  loadTemplate: () => void
+  /** 套用低相关经典模板：switch=仅勾选模板 3 只（其余保留但取消勾选）；append=只补缺失、不动现有 */
+  loadTemplate: (mode?: 'switch' | 'append') => { plans: EtfPlan[]; name: string }
+  /** 撤销：把组合还原为快照 */
+  restorePlans: (plans: EtfPlan[], name: string) => void
   setUi: (patch: Partial<UiState>) => void
   addTrade: (t: Omit<Trade, 'id' | 'strategyId'>) => void
   deleteTrade: (id: string) => void
@@ -263,12 +266,64 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }))
   }, [])
 
-  const loadTemplate = useCallback(() => {
+  const loadTemplate = useCallback(
+    (mode: 'switch' | 'append' = 'switch') => {
+      const prev = strategy.plans.map((p) => ({
+        ...p,
+        small: { ...p.small },
+        large: { ...p.large },
+      }))
+      const prevName = strategy.name
+      const tplWeight = new Map(CLASSIC_TEMPLATE.map((c, i) => [c, [40, 35, 25][i]]))
+      const inTpl = (c: string) => tplWeight.has(c)
+
+      let next: EtfPlan[]
+      if (mode === 'append') {
+        // 只补缺失的模板标的；已在列表里的模板标的顺手勾上，不改用户权重
+        next = prev.map((p) =>
+          inTpl(p.code)
+            ? { ...p, enabled: true, weightPct: p.weightPct > 0 ? p.weightPct : tplWeight.get(p.code)! }
+            : p,
+        )
+        for (const code of CLASSIC_TEMPLATE) {
+          if (!next.some((p) => p.code === code)) {
+            next.push(makePlan(code, strategy.riskMode, tplWeight.get(code)!))
+          }
+        }
+      } else {
+        // 模板 3 只勾选启用；用户自选标的留在列表里但取消勾选，随时可勾回
+        const tpl = CLASSIC_TEMPLATE.map((code) => {
+          const old = prev.find((p) => p.code === code)
+          return old
+            ? { ...old, enabled: true, weightPct: tplWeight.get(code)! }
+            : makePlan(code, strategy.riskMode, tplWeight.get(code)!)
+        })
+        const keep = prev
+          .filter((p) => !inTpl(p.code))
+          .map((p) => ({ ...p, enabled: false }))
+        next = [...tpl, ...keep]
+      }
+
+      setStrategyRaw((s) => {
+        const baseName = (s.name || '当前组合').replace(/( · 已追加经典模板)+$/, '')
+        return {
+        ...s,
+        name: mode === 'append' ? `${baseName} · 已追加经典模板` : '低相关互补经典组合',
+        updatedAt: new Date().toISOString(),
+        plans: next,
+        }
+      })
+      return { plans: prev, name: prevName }
+    },
+    [strategy.plans, strategy.name, strategy.riskMode],
+  )
+
+  const restorePlans = useCallback((plans: EtfPlan[], name: string) => {
     setStrategyRaw((s) => ({
       ...s,
-      name: '低相关互补经典组合',
+      name,
       updatedAt: new Date().toISOString(),
-      plans: CLASSIC_TEMPLATE.map((code, i) => makePlan(code, s.riskMode, [40, 35, 25][i])),
+      plans,
     }))
   }, [])
 
@@ -382,6 +437,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     refreshQuotes,
     removeEtf,
     loadTemplate,
+    restorePlans,
     setUi,
     addTrade,
     deleteTrade,

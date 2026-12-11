@@ -281,3 +281,16 @@ input[type='range']::-webkit-slider-thumb {
 .animate-in {
   animation: fadeUp 0.22s ease both;
 }
+
+/* 撤销条倒计时进度 */
+@keyframes undoCountdown {
+  from {
+    width: 100%;
+  }
+  to {
+    width: 0%;
+  }
+}
+.undo-countdown {
+  animation: undoCountdown 5s linear forwards;
+}
