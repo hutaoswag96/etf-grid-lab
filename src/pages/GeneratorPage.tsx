@@ -1,0 +1,989 @@
+import { useMemo, useState } from 'react'
+import {
+  AlertTriangle,
+  ArrowRight,
+  BadgeCheck,
+  Check,
+  Coins,
+  Grid2x2,
+  Layers,
+  Plus,
+  Shield,
+  Sparkles,
+  Trash2,
+  TrendingDown,
+  Wallet,
+  Zap,
+} from 'lucide-react'
+import { useStore } from '../store'
+import type { EtfComputation, RiskMode } from '../types'
+import { Card, NumberField, SectionHeader, Segmented, SliderRow, Toggle, useToast, Badge } from '../components/ui'
+import { Chart } from '../components/Chart'
+import { ETF_MAP } from '../lib/demoData'
+import { computeBasePct, defaultGridParams, money, pct, commissionLabel, round2, round4, clamp } from '../lib/fee'
+import { buildDrawdownCurve, computeEtfPlan, correlationWarnings, CORR_ALERT } from '../lib/engine'
+import { corrOf } from '../lib/demoData'
+import type { Palette } from '../lib/theme'
+
+/* ---------------------------- 相关性热力条 ---------------------------- */
+function CorrHeat() {
+  const { strategy, pal } = useStore()
+  const codes = strategy.plans.filter((p) => p.enabled).map((p) => p.code)
+  if (codes.length < 2) return null
+
+  const color = (c: number) => {
+    if (c > 0.85) return 'rgba(239,68,68,0.9)'
+    if (c > CORR_ALERT) return 'rgba(239,68,68,0.62)'
+    if (c > 0.45) return 'rgba(245,158,11,0.6)'
+    if (c > 0.15) return 'rgba(37,99,235,0.4)'
+    if (c >= 0) return 'rgba(16,185,129,0.42)'
+    return 'rgba(16,185,129,0.75)'
+  }
+
+  const cell = 34
+  return (
+    <div className="overflow-auto">
+      <div className="inline-block">
+        <div className="flex">
+          <div style={{ width: 92 }} />
+          {codes.map((c) => (
+            <div
+              key={c}
+              className="text-[10px] muted text-center num"
+              style={{ width: cell }}
+              title={ETF_MAP[c]?.shortName}
+            >
+              {(ETF_MAP[c]?.shortName || c).replace('ETF', '').slice(0, 2)}
+            </div>
+          ))}
+        </div>
+        {codes.map((r) => (
+          <div key={r} className="flex items-center">
+            <div className="text-[10.5px] truncate pr-2" style={{ width: 92 }}>
+              <span className="mono">{r}</span>{' '}
+              <span className="muted">{ETF_MAP[r]?.shortName.replace('ETF', '')}</span>
+            </div>
+            {codes.map((c) => {
+              const v = corrOf(r, c)
+              const self = r === c
+              return (
+                <div key={c} style={{ width: cell, padding: 1 }}>
+                  <div
+                    className="flex items-center justify-center rounded-[3px] num"
+                    style={{
+                      height: 26,
+                      background: self ? 'var(--hover)' : color(v),
+                      color: self ? 'var(--muted)' : v > 0.45 ? '#fff' : 'var(--text)',
+                      fontSize: 10,
+                      fontWeight: 600,
+                    }}
+                    title={`${r} × ${c} = ${v.toFixed(2)}`}
+                  >
+                    {v.toFixed(2)}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        ))}
+      </div>
+      <div className="flex items-center gap-3 mt-2 text-[10px] muted">
+        <span className="flex items-center gap-1">
+          <i className="w-2.5 h-2.5 rounded-[2px] inline-block" style={{ background: 'rgba(239,68,68,0.9)' }} />{' '}
+          &gt;0.85 高度重合
+        </span>
+        <span className="flex items-center gap-1">
+          <i className="w-2.5 h-2.5 rounded-[2px] inline-block" style={{ background: 'rgba(245,158,11,0.6)' }} /> 0.45~0.70
+        </span>
+        <span className="flex items-center gap-1">
+          <i className="w-2.5 h-2.5 rounded-[2px] inline-block" style={{ background: 'rgba(16,185,129,0.6)' }} />{' '}
+          &lt;0.15 低相关互补
+        </span>
+      </div>
+    </div>
+  )
+}
+
+/* --------------------------- 保守/激进对比卡 --------------------------- */
+function ModeCard({
+  title,
+  mode,
+  comp,
+  active,
+  onApply,
+  pal,
+}: {
+  title: string
+  mode: RiskMode
+  comp: EtfComputation | null
+  active: boolean
+  onApply: () => void
+  pal: Palette
+}) {
+  const accent = mode === 'aggressive' ? '#f59e0b' : '#2563eb'
+  if (!comp) {
+    return (
+      <Card className="flex-1">
+        <div className="text-[11px] muted">请先添加标的</div>
+      </Card>
+    )
+  }
+  const firstSmall = comp.smallGrids.find((l) => l.shares > 0)
+  const firstLarge = comp.largeGrids.find((l) => l.shares > 0)
+
+  return (
+    <div
+      className="flex-1 rounded-[10px] p-3.5"
+      style={{
+        background: 'var(--card)',
+        border: `1px solid ${active ? accent : 'var(--border)'}`,
+        boxShadow: active ? `0 0 0 1px ${accent}22` : 'none',
+        position: 'relative',
+      }}
+    >
+      <div className="flex items-center justify-between mb-2.5">
+        <div className="flex items-center gap-1.5">
+          {mode === 'aggressive' ? (
+            <Zap size={14} style={{ color: accent }} />
+          ) : (
+            <Shield size={14} style={{ color: accent }} />
+          )}
+          <span className="text-[12.5px] font-semibold" style={{ color: accent }}>
+            {title}
+          </span>
+        </div>
+        {active && (
+          <Badge color={accent} bg={`${accent}18`}>
+            <Check size={10} /> 当前
+          </Badge>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 gap-x-3 gap-y-2 mb-3">
+        <Metric label="动态底仓" value={pct(comp.basePct, 1)} accent={accent} sub={`¥${money(comp.baseAmount, 0)}`} />
+        <Metric
+          label="剩余现金/配额"
+          value={pct(1 - comp.basePct, 1)}
+          sub={`¥${money(comp.cashAmount, 0)}`}
+          accent="var(--muted)"
+        />
+        <Metric
+          label="最大抗跌深度"
+          value={`-${(comp.maxDrawdownDepth * 100).toFixed(1)}%`}
+          accent="var(--danger)"
+          sub={`最低 ${Math.min(
+            ...comp.smallGrids.map((l) => l.buyPrice),
+            ...comp.largeGrids.map((l) => l.buyPrice),
+          ).toFixed(3)}`}
+        />
+        <Metric
+          label="满铺预估净利"
+          value={`¥${money(comp.totalExpectedProfit, 0)}`}
+          accent={pal.up}
+          sub={`小网 ${comp.smallGrids.length} + 大网 ${comp.largeGrids.length} 格`}
+        />
+      </div>
+
+      <div className="space-y-1.5 mb-3">
+        <GridLine
+          color="var(--small)"
+          label="小网"
+          kind="等比"
+          detail={`步长 ${pct(comp.smallStep, 2)} × ${comp.smallCount} 格`}
+          extra={`预算 ¥${money(comp.smallBudget, 0)} · 首格 ${firstSmall?.shares ?? 0} 份 · 单格净利 ¥${money(comp.smallAvgNet, 2)}`}
+        />
+        <GridLine
+          color="var(--large)"
+          label="大网"
+          kind="等差"
+          detail={`步长 ${pct(comp.largeStep, 2)} × ${comp.largeCount} 格`}
+          extra={`预算 ¥${money(comp.largeBudget, 0)} · 首格 ${firstLarge?.shares ?? 0} 份 · 单格净利 ¥${money(comp.largeAvgNet, 2)}`}
+        />
+      </div>
+
+      <button
+        className={`btn w-full justify-center ${active ? '' : 'btn-primary'}`}
+        style={active ? { borderColor: accent, color: accent } : { background: accent, borderColor: accent }}
+        onClick={onApply}
+      >
+        {active ? <><BadgeCheck size={13} /> 已应用此模式</> : <>应用 {title} <ArrowRight size={13} /></>}
+      </button>
+    </div>
+  )
+}
+
+function Metric({
+  label,
+  value,
+  sub,
+  accent,
+}: {
+  label: string
+  value: string
+  sub?: string
+  accent: string
+}) {
+  return (
+    <div>
+      <div className="text-[10px] muted">{label}</div>
+      <div className="text-[15px] font-semibold num leading-tight" style={{ color: accent }}>
+        {value}
+      </div>
+      {sub && <div className="text-[10px] muted num truncate">{sub}</div>}
+    </div>
+  )
+}
+
+function GridLine({
+  color,
+  label,
+  kind,
+  detail,
+  extra,
+}: {
+  color: string
+  label: string
+  kind: string
+  detail: string
+  extra: string
+}) {
+  return (
+    <div
+      className="flex items-start gap-2 px-2 py-1.5 rounded-[6px]"
+      style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+    >
+      <span className="mt-[3px] w-1.5 h-1.5 rounded-full shrink-0" style={{ background: color }} />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5">
+          <span className="text-[11.5px] font-semibold" style={{ color }}>
+            {label}
+          </span>
+          <span className="text-[10px] muted">{kind}</span>
+          <span className="text-[11px] num ml-auto">{detail}</span>
+        </div>
+        <div className="text-[10px] muted num mt-0.5 truncate">{extra}</div>
+      </div>
+    </div>
+  )
+}
+
+/** 把单档资金换算成占该档总配额的比例（堆叠恒为 100%） */
+function share(amount: number, b: { base: number; small: number; large: number; idle: number }) {
+  const total = b.base + b.small + b.large + b.idle
+  return total > 0 ? Number(((amount / total) * 100).toFixed(2)) : 0
+}
+
+/* ============================== 主页面 ============================== */
+export default function GeneratorPage() {
+  const {
+    strategy,
+    portfolio,
+    updateStrategy,
+    updatePlan,
+    applyRiskMode,
+    addEtf,
+    removeEtf,
+    loadTemplate,
+    ui,
+    setUi,
+    pal,
+  } = useStore()
+  const toast = useToast()
+  const [showAdd, setShowAdd] = useState(false)
+
+  const activeCode = ui.activeCode
+  const activeComp = portfolio.etfs.find((e) => e.code === activeCode) || portfolio.etfs[0]
+  const activePlan = strategy.plans.find((p) => p.code === (activeComp?.code || activeCode))
+  const meta = activeComp?.meta
+
+  const warnings = useMemo(
+    () => correlationWarnings(strategy.plans.filter((p) => p.enabled).map((p) => p.code)),
+    [strategy.plans],
+  )
+
+  /* 保守 / 激进 两套测算（基于同一预算） */
+  const budget = activeComp?.budget ?? 0
+  const conservativeComp = useMemo(() => {
+    if (!activePlan || !meta) return null
+    const g = defaultGridParams('conservative')
+    return computeEtfPlan(
+      {
+        ...activePlan,
+        basePct: computeBasePct(meta.percentile, 'conservative'),
+        small: { ...g.small },
+        large: { ...g.large },
+      },
+      meta,
+      budget,
+      strategy.fee,
+    )
+  }, [activePlan, meta, budget, strategy.fee])
+
+  const aggressiveComp = useMemo(() => {
+    if (!activePlan || !meta) return null
+    const g = defaultGridParams('aggressive')
+    return computeEtfPlan(
+      {
+        ...activePlan,
+        basePct: computeBasePct(meta.percentile, 'aggressive'),
+        small: { ...g.small },
+        large: { ...g.large },
+      },
+      meta,
+      budget,
+      strategy.fee,
+    )
+  }, [activePlan, meta, budget, strategy.fee])
+
+  /* 压力测试曲线（跟随当前微调） */
+  const curve = useMemo(() => (activeComp ? buildDrawdownCurve(activeComp, 20, 0.5) : []), [activeComp])
+
+  const chartOption = useMemo(
+    () => ({
+      animationDuration: 220,
+      grid: { left: 8, right: 8, top: 30, bottom: 4, containLabel: true },
+      legend: {
+        top: 0,
+        left: 0,
+        itemWidth: 8,
+        itemHeight: 8,
+        textStyle: { color: pal.muted, fontSize: 10 },
+        data: ['底仓', '小网', '大网', '闲置现金'],
+      },
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        backgroundColor: pal.card,
+        borderColor: pal.border,
+        textStyle: { color: pal.text, fontSize: 11 },
+        formatter: (params: any[]) => {
+          const bucket = curve[params[0]?.dataIndex ?? 0]
+          if (!bucket) return ''
+          const total = bucket.base + bucket.small + bucket.large + bucket.idle
+          const row = (name: string, amount: number) =>
+            `${name}：¥${money(amount, 0)}（${((amount / (total || 1)) * 100).toFixed(1)}%）`
+          return [
+            `跌幅 <b>${bucket.label}</b> · 配额 ¥${money(total, 0)}`,
+            row('底仓', bucket.base),
+            row('小网', bucket.small),
+            row('大网', bucket.large),
+            row('闲置现金', bucket.idle),
+          ].join('<br/>')
+        },
+      },
+      xAxis: {
+        type: 'category',
+        data: curve.map((c) => c.label),
+        axisLine: { lineStyle: { color: pal.border } },
+        axisTick: { show: false },
+        axisLabel: { color: pal.axisLabel, fontSize: 10, interval: 1 },
+      },
+      yAxis: {
+        type: 'value',
+        max: 100,
+        splitLine: { lineStyle: { color: pal.gridLine } },
+        axisLabel: { color: pal.axisLabel, fontSize: 10, formatter: (v: number) => `${v}%` },
+      },
+      series: [
+        {
+          name: '底仓',
+          type: 'bar',
+          stack: 'cap',
+          data: curve.map((c) => share(c.base, c)),
+          itemStyle: { color: pal.base },
+          barMaxWidth: 26,
+          emphasis: { focus: 'series' },
+        },
+        {
+          name: '小网',
+          type: 'bar',
+          stack: 'cap',
+          data: curve.map((c) => share(c.small, c)),
+          itemStyle: { color: pal.small },
+        },
+        {
+          name: '大网',
+          type: 'bar',
+          stack: 'cap',
+          data: curve.map((c) => share(c.large, c)),
+          itemStyle: { color: pal.large },
+        },
+        {
+          name: '闲置现金',
+          type: 'bar',
+          stack: 'cap',
+          data: curve.map((c) => share(c.idle, c)),
+          itemStyle: { color: pal.cash, opacity: 0.4 },
+        },
+      ],
+    }),
+    [curve, pal],
+  )
+
+  if (!activePlan || !meta) {
+    return (
+      <Card>
+        <div className="text-[12px] muted">组合为空，请先添加标的。</div>
+      </Card>
+    )
+  }
+
+  const applyMode = (mode: RiskMode) => {
+    updatePlan(meta.code, {
+      basePct: computeBasePct(meta.percentile, mode),
+      ...defaultGridParams(mode),
+      riskMode: mode,
+    })
+    toast.show(`已应用${mode === 'aggressive' ? '激进' : '保守'}模式参数`)
+  }
+
+  const addable = Object.keys(ETF_MAP).filter((c) => !strategy.plans.some((p) => p.code === c))
+
+  return (
+    <div className="space-y-4">
+      {toast.node}
+
+      {/* ===== 全局设置栏 ===== */}
+      <Card>
+        <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3 items-end">
+          <div>
+            <label className="label">总投入资金</label>
+            <div className="flex items-center gap-1.5">
+              <NumberField
+                value={strategy.totalCapital}
+                onChange={(v) => updateStrategy({ totalCapital: Math.max(10000, v) })}
+                step={10000}
+                prefix="¥"
+              />
+            </div>
+            <div className="flex gap-1 mt-1.5">
+              {[100000, 200000, 500000].map((v) => (
+                <button
+                  key={v}
+                  className="text-[10px] px-1.5 py-[1px] rounded-[4px] muted"
+                  style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+                  onClick={() => updateStrategy({ totalCapital: v })}
+                >
+                  {v / 10000}万
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="label">资金模式</label>
+            <Segmented
+              value={strategy.capitalMode}
+              options={[
+                { value: 'shared', label: '共用备用金池', icon: <Wallet size={11} /> },
+                { value: 'standalone', label: '单标的独立池', icon: <Layers size={11} /> },
+              ]}
+              onChange={(v) => updateStrategy({ capitalMode: v })}
+            />
+            <div className="text-[10px] muted mt-1.5">
+              {strategy.capitalMode === 'shared'
+                ? `全组合共用一个资金池，卖出回流供其他标的加仓`
+                : '各标的现金互不串用，单标的额度封顶'}
+            </div>
+          </div>
+
+          <div>
+            <label className="label">佣金率（万分比）</label>
+            <div className="flex items-center gap-1.5">
+              <NumberField
+                value={round4(strategy.fee.commission * 10000)}
+                onChange={(v) => updateStrategy({ fee: { ...strategy.fee, commission: clamp(v / 10000, 0, 0.003) } })}
+                step={0.1}
+                suffix="‱"
+                width="flex-1 min-w-0"
+              />
+              <span className="chip" style={{ background: 'var(--hover)', color: 'var(--muted)' }}>
+                {commissionLabel(strategy.fee.commission)}
+              </span>
+            </div>
+            <div className="flex gap-1 mt-1.5">
+              {[0.8, 1, 2.5].map((v) => (
+                <button
+                  key={v}
+                  className="text-[10px] px-1.5 py-[1px] rounded-[4px] muted"
+                  style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+                  onClick={() => updateStrategy({ fee: { ...strategy.fee, commission: v / 10000 } })}
+                >
+                  万{v}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="label">过户费 / 规费</label>
+            <NumberField
+              value={round4(strategy.fee.transferFee * 10000)}
+              onChange={(v) => updateStrategy({ fee: { ...strategy.fee, transferFee: clamp(v / 10000, 0, 0.001) } })}
+              step={0.1}
+              suffix="‱"
+            />
+            <div className="mt-1.5">
+              <Toggle
+                checked={strategy.fee.minFiveExempt}
+                onChange={(v) => updateStrategy({ fee: { ...strategy.fee, minFiveExempt: v } })}
+                label={strategy.fee.minFiveExempt ? '免 5（无 5 元下限）' : '不免 5（最低 5 元）'}
+              />
+            </div>
+          </div>
+
+          <div className="col-span-2 lg:col-span-1">
+            <label className="label">共用池总额（0 = 自动汇总）</label>
+            <NumberField
+              value={strategy.sharedPoolTotal}
+              onChange={(v) => updateStrategy({ sharedPoolTotal: Math.max(0, v) })}
+              step={10000}
+              prefix="¥"
+            />
+            <div className="text-[10px] muted mt-1.5 flex items-center gap-1">
+              <Coins size={10} />
+              当前自动汇总 ¥{money(portfolio.totalCash, 0)}
+            </div>
+          </div>
+        </div>
+
+        <div
+          className="mt-3 pt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[10.5px] muted"
+          style={{ borderTop: '1px solid var(--border)' }}
+        >
+          <span>· 场内 ETF 免收印花税</span>
+          <span>
+            · 手续费公式：{strategy.fee.minFiveExempt ? '成交金额 × (佣金率 + 规费率)' : 'max(5 元, 成交金额 × 佣金率) + 成交金额 × 规费率'}
+          </span>
+          <span>· 最小委托单位 100 份</span>
+          <span className="num">· 名义现金 ¥{money(portfolio.totalCash, 0)}</span>
+        </div>
+      </Card>
+
+      {/* ===== 标的 + 相关性 ===== */}
+      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] gap-4">
+        <Card>
+          <SectionHeader
+            title="组合标的"
+            sub="点击切换当前编辑标的 · 权重自动归一化为预算占比"
+            icon={<Grid2x2 size={14} />}
+            right={
+              <>
+                <button className="btn h-7" onClick={() => loadTemplate()}>
+                  <Sparkles size={12} /> 低相关经典模板
+                </button>
+                <button className="btn btn-primary h-7" onClick={() => setShowAdd((v) => !v)}>
+                  <Plus size={12} /> 添加标的
+                </button>
+              </>
+            }
+          />
+
+          <div className="space-y-1.5">
+            {strategy.plans.map((p) => {
+              const m = ETF_MAP[p.code]
+              const comp = portfolio.etfs.find((e) => e.code === p.code)
+              const active = (activeComp?.code || '') === p.code
+              return (
+                <div
+                  key={p.code}
+                  className="flex items-center gap-2 px-2.5 py-2 rounded-[7px] cursor-pointer transition-colors"
+                  style={{
+                    background: active ? 'var(--hover)' : 'transparent',
+                    border: `1px solid ${active ? 'var(--border)' : 'transparent'}`,
+                  }}
+                  onClick={() => setUi({ activeCode: p.code })}
+                >
+                  <input
+                    type="checkbox"
+                    checked={p.enabled}
+                    onChange={(e) => updatePlan(p.code, { enabled: e.target.checked })}
+                    onClick={(e) => e.stopPropagation()}
+                    style={{ accentColor: 'var(--base)' }}
+                  />
+                  <div className="w-[118px] sm:w-[150px] shrink-0 min-w-0">
+                    <div className="text-[12px] font-semibold leading-tight flex items-center gap-1.5">
+                      <span className="mono">{p.code}</span>
+                      <span className="truncate">{m?.shortName}</span>
+                    </div>
+                    <div className="text-[10px] muted">
+                      {m?.category} · {m?.settlement}
+                    </div>
+                  </div>
+                  <div className="w-[58px] sm:w-[74px] shrink-0 text-right">
+                    <div className="text-[11px] num font-semibold">{m?.refPrice.toFixed(3)}</div>
+                    <div
+                      className="text-[10px] num"
+                      style={{
+                        color:
+                          (m?.percentile ?? 0) < 20
+                            ? 'var(--base)'
+                            : (m?.percentile ?? 0) > 70
+                              ? 'var(--warn)'
+                              : 'var(--muted)',
+                      }}
+                    >
+                      分位 {(m?.percentile ?? 0).toFixed(1)}%
+                    </div>
+                  </div>
+                  <div className="hidden sm:flex flex-1 items-center gap-2 min-w-0">
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={p.weightPct}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => updatePlan(p.code, { weightPct: Number(e.target.value) })}
+                      style={{ width: 90 }}
+                    />
+                    <span className="text-[11px] num w-[34px] text-right">{p.weightPct}%</span>
+                  </div>
+                  <div className="w-[72px] sm:w-[92px] shrink-0 text-right">
+                    <div className="text-[11px] num">¥{money(comp?.budget ?? 0, 0)}</div>
+                    <div className="text-[10px] muted num">底仓 {pct(p.basePct, 0)}</div>
+                  </div>
+                  <button
+                    className="btn btn-ghost h-6 px-1 shrink-0"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      removeEtf(p.code)
+                    }}
+                    title="移除"
+                  >
+                    <Trash2 size={12} className="muted" />
+                  </button>
+                </div>
+              )
+            })}
+            {!strategy.plans.length && <div className="text-[11px] muted py-4">尚未添加标的</div>}
+          </div>
+
+          {showAdd && (
+            <div className="mt-2.5 p-2 rounded-[7px] animate-in" style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}>
+              <div className="text-[10.5px] muted mb-1.5">可添加标的（内置 5 只跨资产 ETF）</div>
+              <div className="flex flex-wrap gap-1.5">
+                {addable.map((c) => (
+                  <button
+                    key={c}
+                    className="btn h-6 text-[11px]"
+                    onClick={() => {
+                      const conflicts = strategy.plans
+                        .filter((p) => p.enabled)
+                        .map((p) => ({ code: p.code, corr: corrOf(p.code, c) }))
+                        .filter((x) => x.corr > CORR_ALERT)
+                      addEtf(c, 20)
+                      setUi({ activeCode: c })
+                      if (conflicts.length) {
+                        const worst = conflicts.sort((a, b) => b.corr - a.corr)[0]
+                        toast.show(
+                          `已添加，但与 ${worst.code} 相关性 ${worst.corr.toFixed(2)}：同向重合，共用池易同时被抽血`,
+                        )
+                      } else {
+                        toast.show(`已添加 ${ETF_MAP[c].shortName}`)
+                      }
+                    }}
+                  >
+                    <Plus size={10} /> {c} {ETF_MAP[c].shortName}
+                  </button>
+                ))}
+                {!addable.length && <span className="text-[11px] muted">已全部添加</span>}
+              </div>
+            </div>
+          )}
+
+          <div className="mt-3 pt-3" style={{ borderTop: '1px solid var(--border)' }}>
+            <div className="text-[11px] muted mb-1.5">相关性矩阵（日收益，近 1 年）</div>
+            <CorrHeat />
+          </div>
+        </Card>
+
+        <div className="space-y-3">
+          {warnings.length > 0 ? (
+            <div
+              className="rounded-[10px] p-3"
+              style={{ background: 'var(--up-bg)', border: '1px solid rgba(239,68,68,0.35)' }}
+            >
+              <div className="flex items-center gap-1.5 mb-1.5">
+                <AlertTriangle size={13} style={{ color: 'var(--danger)' }} />
+                <span className="text-[12px] font-semibold" style={{ color: 'var(--danger)' }}>
+                  相关性体检未通过（{warnings.length} 组）
+                </span>
+              </div>
+              {warnings.map((w, i) => (
+                <div key={i} className="text-[10.5px] leading-relaxed" style={{ color: 'var(--text)' }}>
+                  · {w.title} —— {w.detail}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="rounded-[10px] p-3" style={{ background: 'var(--cash-bg)', border: '1px solid rgba(16,185,129,0.35)' }}>
+              <div className="flex items-center gap-1.5">
+                <BadgeCheck size={13} style={{ color: 'var(--cash)' }} />
+                <span className="text-[12px] font-semibold" style={{ color: 'var(--cash)' }}>
+                  相关性体检通过
+                </span>
+              </div>
+              <div className="text-[10.5px] muted mt-1">
+                所有标的相关系数 ≤ {CORR_ALERT}，共用池不会被同向同时抽血。平均相关 {portfolio.avgCorrelation.toFixed(2)}
+              </div>
+            </div>
+          )}
+
+          <Card>
+            <SectionHeader
+              title="组合资金分解"
+              sub={`总投入 ¥${money(strategy.totalCapital, 0)} · 名义现金 ¥${money(portfolio.totalCash, 0)}`}
+              icon={<Wallet size={14} />}
+            />
+            <div className="space-y-2">
+              <Bar label="动态底仓" value={portfolio.totalBase} total={strategy.totalCapital} color="var(--base)" />
+              <Bar label="小网已铺" value={portfolio.etfs.reduce((s, e) => s + e.smallCapitalUsed, 0)} total={strategy.totalCapital} color="var(--small)" />
+              <Bar label="大网已铺" value={portfolio.etfs.reduce((s, e) => s + e.largeCapitalUsed, 0)} total={strategy.totalCapital} color="var(--large)" />
+              <Bar label="闲置现金（取整残差）" value={portfolio.totalIdle} total={strategy.totalCapital} color="var(--cash)" />
+            </div>
+            <div className="mt-2.5 pt-2.5 text-[10.5px] muted num" style={{ borderTop: '1px solid var(--border)' }}>
+              资金覆盖率{' '}
+              <span style={{ color: 'var(--text)', fontWeight: 600 }}>
+                {((portfolio.totalDeployed / strategy.totalCapital) * 100).toFixed(1)}%
+              </span>{' '}
+              · 满铺预估净利{' '}
+              <span style={{ color: 'var(--up)', fontWeight: 600 }}>¥{money(portfolio.totalExpectedProfit, 0)}</span>
+            </div>
+          </Card>
+
+          <Card>
+            <SectionHeader title="当前标的状态" sub={`${meta.code} ${meta.name}`} icon={<TrendingDown size={14} />} />
+            <div className="grid grid-cols-2 gap-2">
+              <Metric label="参考价" value={meta.refPrice.toFixed(3)} accent="var(--text)" sub={`${meta.settlement} · ${meta.market === 'HK' ? '港股通' : 'A股'}`} />
+              <Metric label="历史估值分位" value={pct(meta.percentile / 100, 1)} accent="var(--muted)" sub={meta.indexName} />
+              <Metric label="年化波动率" value={pct(meta.annualVol, 0)} accent="var(--text)" sub="近 250 交易日" />
+              <Metric label="预算 / 底仓" value={`¥${money(budget, 0)}`} accent="var(--base)" sub={`底仓 ¥${money(activeComp?.baseAmount ?? 0, 0)}`} />
+            </div>
+          </Card>
+        </div>
+      </div>
+
+      {/* ===== 保守 / 激进 对比 ===== */}
+      <Card>
+        <SectionHeader
+          title="保守 / 激进 双模式对比"
+          sub={`基于 ${meta.code} 当前 ${meta.percentile.toFixed(1)}% 历史分位，底仓比例由分位公式动态推导`}
+          icon={<Layers size={14} />}
+          right={
+            <Segmented
+              value={strategy.riskMode}
+              options={[
+                { value: 'conservative', label: '保守全局', color: 'var(--base)' },
+                { value: 'aggressive', label: '激进全局', color: 'var(--large)' },
+              ]}
+              onChange={(v) => applyRiskMode(v as RiskMode)}
+            />
+          }
+        />
+
+        <div className="flex flex-col lg:flex-row gap-3">
+          <ModeCard
+            title="保守模式"
+            mode="conservative"
+            comp={conservativeComp}
+            active={activePlan.riskMode === 'conservative'}
+            onApply={() => applyMode('conservative')}
+            pal={pal}
+          />
+          <ModeCard
+            title="激进模式"
+            mode="aggressive"
+            comp={aggressiveComp}
+            active={activePlan.riskMode === 'aggressive'}
+            onApply={() => applyMode('aggressive')}
+            pal={pal}
+          />
+        </div>
+
+        <div className="mt-2.5 pt-2.5 text-[10.5px] muted" style={{ borderTop: '1px solid var(--border)' }}>
+          公式：激进 basePct = clamp(70 − 0.6 × 分位, 15, 70) ／ 保守 basePct = clamp(55 − 0.5 × 分位, 10, 55)；分位越低底仓越重（防踏空），分位越高底仓越轻、现金越多（防高位接盘）。
+        </div>
+      </Card>
+
+      {/* ===== 微调 + 压力测试 ===== */}
+      <div className="grid grid-cols-1 xl:grid-cols-[360px_minmax(0,1fr)] gap-4 items-start">
+        <Card>
+          <SectionHeader
+            title="实时微调"
+            sub={`${meta.code} · 预算 ¥${money(budget, 0)}`}
+            icon={<Zap size={14} />}
+            right={<Badge color="var(--muted)">实时联动</Badge>}
+          />
+          <div className="space-y-3.5">
+            <SliderRow
+              label="动态底仓比例"
+              value={activePlan.basePct}
+              min={0.05}
+              max={0.85}
+              step={0.01}
+              onChange={(v) => updatePlan(meta.code, { basePct: v })}
+              format={(v) => pct(v, 1)}
+              hint="分位公式给出的默认值，可手动覆盖"
+              accent="var(--base)"
+            />
+            <div>
+              <SliderRow
+                label="小网步长（等比）"
+                value={activePlan.small.step}
+                min={0.005}
+                max={0.05}
+                step={0.001}
+                onChange={(v) => updatePlan(meta.code, { small: { ...activePlan.small, step: v } })}
+                format={(v) => pct(v, 1)}
+                accent="var(--small)"
+              />
+              <div className="mt-2.5">
+                <SliderRow
+                  label="小网格数"
+                  value={activePlan.small.count}
+                  min={3}
+                  max={20}
+                  step={1}
+                  onChange={(v) => updatePlan(meta.code, { small: { ...activePlan.small, count: v } })}
+                  format={(v) => `${v} 格`}
+                  accent="var(--small)"
+                />
+              </div>
+            </div>
+            <div>
+              <SliderRow
+                label="大网步长（等差）"
+                value={activePlan.large.step}
+                min={0.01}
+                max={0.15}
+                step={0.005}
+                onChange={(v) => updatePlan(meta.code, { large: { ...activePlan.large, step: v } })}
+                format={(v) => pct(v, 1)}
+                accent="var(--large)"
+              />
+              <div className="mt-2.5">
+                <SliderRow
+                  label="大网格数"
+                  value={activePlan.large.count}
+                  min={1}
+                  max={10}
+                  step={1}
+                  onChange={(v) => updatePlan(meta.code, { large: { ...activePlan.large, count: v } })}
+                  format={(v) => `${v} 格`}
+                  accent="var(--large)"
+                />
+              </div>
+            </div>
+            <SliderRow
+              label="小网占现金比例"
+              value={activePlan.smallShare}
+              min={0.1}
+              max={0.7}
+              step={0.005}
+              onChange={(v) => updatePlan(meta.code, { smallShare: v })}
+              format={(v) => pct(v, 1)}
+              hint="默认 37.5%（35%~40%），大网拿剩余"
+              accent="var(--small)"
+            />
+            <SliderRow
+              label="单标的抽水上限"
+              value={activePlan.maxPoolShare}
+              min={0.1}
+              max={1}
+              step={0.05}
+              onChange={(v) => updatePlan(meta.code, { maxPoolShare: v })}
+              format={(v) => pct(v, 0)}
+              hint="该标的可占用共用池的最高比例（默认 50%）"
+              accent="var(--cash)"
+            />
+          </div>
+
+          <div className="mt-3 pt-3 grid grid-cols-2 gap-2" style={{ borderTop: '1px solid var(--border)' }}>
+            <Metric label="小网占用" value={`¥${money(activeComp?.smallCapitalUsed ?? 0, 0)}`} accent="var(--small)" sub={`${activeComp?.smallGrids.filter((l) => l.shares > 0).length ?? 0} 格`} />
+            <Metric label="大网占用" value={`¥${money(activeComp?.largeCapitalUsed ?? 0, 0)}`} accent="var(--large)" sub={`${activeComp?.largeGrids.filter((l) => l.shares > 0).length ?? 0} 格`} />
+            <Metric label="闲置现金" value={`¥${money(activeComp?.idleCash ?? 0, 0)}`} accent="var(--cash)" sub="取整残差" />
+            <Metric label="最深抗跌" value={`-${((activeComp?.maxDrawdownDepth ?? 0) * 100).toFixed(1)}%`} accent="var(--danger)" sub="大网最后一格" />
+          </div>
+
+          <div className="mt-2 text-[10px] muted leading-relaxed">
+            口径说明：小网/大网按「非底仓现金」分配（小网 {pct(activePlan.smallShare, 1)} / 大网{' '}
+            {pct(1 - activePlan.smallShare, 1)}），折算到该标的配额约{' '}
+            <span className="num" style={{ color: 'var(--small)' }}>
+              {pct((1 - activePlan.basePct) * activePlan.smallShare, 1)}
+            </span>{' '}
+            /{' '}
+            <span className="num" style={{ color: 'var(--large)' }}>
+              {pct((1 - activePlan.basePct) * (1 - activePlan.smallShare), 1)}
+            </span>
+            ；底仓 {pct(activePlan.basePct, 1)} + 网格现金 {pct(1 - activePlan.basePct, 1)} = 100%。
+          </div>
+
+          <button
+            className="btn btn-primary w-full justify-center h-8 mt-3"
+            onClick={() => {
+              updateStrategy({ updatedAt: new Date().toISOString() })
+              toast.show('已确认启用并加入实盘清单')
+              setUi({ page: 'orders' })
+            }}
+          >
+            <Check size={13} /> 确认启用并加入实盘
+          </button>
+        </Card>
+
+        <Card>
+          <SectionHeader
+            title="各跌幅档位下的资金分布"
+            sub="堆叠柱状图：越深跌幅，小网/大网逐格触发，现金逐级转换为持仓"
+            icon={<TrendingDown size={14} />}
+          />
+          <Chart option={chartOption as any} height={340} themeKey={`${ui.theme}-${ui.scheme}`} />
+          <div className="mt-2 grid grid-cols-3 gap-2">
+            <div className="px-2 py-1.5 rounded-[6px]" style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}>
+              <div className="text-[10px] muted">-5% 时已投入</div>
+              <div className="text-[12.5px] font-semibold num">
+                {((curve.find((c) => Math.abs(c.depth - 0.05) < 0.013)?.deployedPct ?? 0) * 100).toFixed(1)}%
+              </div>
+            </div>
+            <div className="px-2 py-1.5 rounded-[6px]" style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}>
+              <div className="text-[10px] muted">-20% 时已投入</div>
+              <div className="text-[12.5px] font-semibold num">
+                {((curve.find((c) => Math.abs(c.depth - 0.2) < 0.013)?.deployedPct ?? 0) * 100).toFixed(1)}%
+              </div>
+            </div>
+            <div className="px-2 py-1.5 rounded-[6px]" style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}>
+              <div className="text-[10px] muted">满铺（-50%）</div>
+              <div className="text-[12.5px] font-semibold num">
+                {((curve[curve.length - 1]?.deployedPct ?? 0) * 100).toFixed(1)}%
+              </div>
+            </div>
+          </div>
+          <div className="mt-2 text-[10px] muted leading-relaxed">
+            横轴按 2.5% 跌幅步进；投入比例 =（底仓 + 该跌幅下已触发的网格买入金额）/ 该标的配额。柱子各段为「占配额比例」，四段合计恒为 100%。
+            闲置段来自 100 份取整残差 + 未到触发价的档位资金。
+          </div>
+        </Card>
+      </div>
+    </div>
+  )
+}
+
+function Bar({ label, value, total, color }: { label: string; value: number; total: number; color: string }) {
+  const w = total > 0 ? Math.min(100, (value / total) * 100) : 0
+  return (
+    <div>
+      <div className="flex items-center justify-between text-[11px] mb-1">
+        <span className="muted flex items-center gap-1.5">
+          <i className="w-2 h-2 rounded-[2px] inline-block" style={{ background: color }} />
+          {label}
+        </span>
+        <span className="num">
+          ¥{money(value, 0)} <span className="muted">({w.toFixed(1)}%)</span>
+        </span>
+      </div>
+      <div className="h-[5px] rounded-full overflow-hidden" style={{ background: 'var(--border)' }}>
+        <div className="h-full rounded-full transition-all" style={{ width: `${w}%`, background: color }} />
+      </div>
+    </div>
+  )
+}

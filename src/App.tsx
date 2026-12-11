@@ -1,0 +1,40 @@
+import { StoreProvider, useStore } from './store'
+import { Sidebar, MobileTabBar } from './components/Sidebar'
+import { TopBar, KpiCards } from './components/TopBar'
+import GeneratorPage from './pages/GeneratorPage'
+import OrdersPage from './pages/OrdersPage'
+import LedgerPage from './pages/LedgerPage'
+import ChartPage from './pages/ChartPage'
+
+function Shell() {
+  const { ui } = useStore()
+  return (
+    <div className="flex min-h-screen" style={{ background: 'var(--bg)' }}>
+      <Sidebar />
+      <main className="flex-1 min-w-0 px-3.5 md:px-6 py-4 pb-24 md:pb-6" style={{ maxWidth: 1560 }}>
+        <TopBar />
+        <KpiCards />
+        <div key={ui.page} className="animate-in">
+          {ui.page === 'generator' && <GeneratorPage />}
+          {ui.page === 'orders' && <OrdersPage />}
+          {ui.page === 'ledger' && <LedgerPage />}
+          {ui.page === 'chart' && <ChartPage />}
+        </div>
+        <footer className="mt-6 pt-4 text-[10px] muted flex flex-wrap gap-x-4 gap-y-1" style={{ borderTop: '1px solid var(--border)' }}>
+          <span>ETF Grid Lab · 大小交叉网格策略生成器与实盘记录本</span>
+          <span>数据本地持久化（LocalStorage），预留 FastAPI + AKShare 适配接口</span>
+          <span>演示行情为内置模拟序列，实盘前请以券商/交易所报价为准</span>
+        </footer>
+      </main>
+      <MobileTabBar />
+    </div>
+  )
+}
+
+export default function App() {
+  return (
+    <StoreProvider>
+      <Shell />
+    </StoreProvider>
+  )
+}

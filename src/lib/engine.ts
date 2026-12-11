@@ -1,0 +1,251 @@
+import type {
+  EtfComputation,
+  EtfMeta,
+  EtfPlan,
+  PoolWarning,
+  RiskMode,
+  Strategy,
+} from '../types'
+import { ETF_MAP, corrOf } from './demoData'
+import { clamp, computeBasePct, defaultGridParams, round2, round4 } from './fee'
+import { avgNetProfit, buildGrids, capitalUsed, maxDrawdownDepth, totalNetProfit } from './grid'
+import type { MatchResult } from './trade'
+
+/** 依据标的分位与模式，生成一份默认方案（底仓 + 大小网参数） */
+export function makePlan(code: string, riskMode: RiskMode, weightPct = 0, enabled = true): EtfPlan {
+  const meta = ETF_MAP[code]
+  const pct = meta ? computeBasePct(meta.percentile, riskMode) : 0.4
+  const g = defaultGridParams(riskMode)
+  return {
+    code,
+    weightPct,
+    basePct: pct,
+    riskMode,
+    small: { ...g.small },
+    large: { ...g.large },
+    smallShare: 0.375,
+    maxPoolShare: 0.5,
+    enabled,
+  }
+}
+
+/** 单标的完整测算 */
+export function computeEtfPlan(
+  plan: EtfPlan,
+  meta: EtfMeta,
+  budget: number,
+  fee: Strategy['fee'],
+): EtfComputation {
+  const basePct = clamp(plan.basePct, 0, 1)
+  const baseAmount = round2(budget * basePct)
+  const cashAmount = round2(budget - baseAmount)
+  const smallShare = clamp(plan.smallShare, 0.05, 0.95)
+  const smallBudget = round2(cashAmount * smallShare)
+  const largeBudget = round2(cashAmount - smallBudget)
+
+  const smallGrids = buildGrids(meta.code, meta.refPrice, 'small', plan.small, smallBudget, fee)
+  const largeGrids = buildGrids(meta.code, meta.refPrice, 'large', plan.large, largeBudget, fee)
+
+  const smallCapitalUsed = capitalUsed(smallGrids)
+  const largeCapitalUsed = capitalUsed(largeGrids)
+  const idleCash = round2(cashAmount - smallCapitalUsed - largeCapitalUsed)
+
+  const smallDepth = maxDrawdownDepth(meta.refPrice, smallGrids)
+  const largeDepth = maxDrawdownDepth(meta.refPrice, largeGrids)
+  // 大小网叠加后的理论最大抗跌深度（以最深的大网档位为准）
+  const deepest = Math.max(smallDepth, largeDepth)
+
+  return {
+    code: meta.code,
+    meta,
+    budget,
+    basePct,
+    baseAmount,
+    cashAmount,
+    smallBudget,
+    largeBudget,
+    smallStep: plan.small.step,
+    smallCount: smallGrids.length,
+    largeStep: plan.large.step,
+    largeCount: largeGrids.length,
+    smallGrids,
+    largeGrids,
+    smallCapitalUsed,
+    largeCapitalUsed,
+    idleCash,
+    maxDrawdownDepth: round4(deepest),
+    smallAvgNet: avgNetProfit(smallGrids),
+    largeAvgNet: avgNetProfit(largeGrids),
+    totalExpectedProfit: round2(totalNetProfit(smallGrids) + totalNetProfit(largeGrids)),
+  }
+}
+
+export interface PortfolioResult {
+  etfs: EtfComputation[]
+  totalCapital: number
+  /** 实际投入使用（底仓 + 网格已铺） */
+  totalDeployed: number
+  totalBase: number
+  totalGridCapital: number
+  /** 取整残差造成的闲置 */
+  totalIdle: number
+  /** 名义现金（非底仓总额），= totalDeployed 的备用金部分 */
+  totalCash: number
+  totalExpectedProfit: number
+  warnings: PoolWarning[]
+  avgCorrelation: number
+}
+
+export function computePortfolio(strategy: Strategy): PortfolioResult {
+  const active = strategy.plans.filter((p) => p.enabled && ETF_MAP[p.code])
+  const weightSum = active.reduce((s, p) => s + Math.max(0, p.weightPct), 0)
+  const etfs: EtfComputation[] = []
+
+  for (const plan of active) {
+    const meta = ETF_MAP[plan.code]
+    const w = weightSum > 0 ? Math.max(0, plan.weightPct) / weightSum : 1 / Math.max(1, active.length)
+    etfs.push(computeEtfPlan(plan, meta, round2(strategy.totalCapital * w), strategy.fee))
+  }
+
+  const totalBase = round2(etfs.reduce((s, e) => s + e.baseAmount, 0))
+  const totalCash = round2(etfs.reduce((s, e) => s + e.cashAmount, 0))
+  const totalGridCapital = round2(etfs.reduce((s, e) => s + e.smallCapitalUsed + e.largeCapitalUsed, 0))
+  const totalIdle = round2(etfs.reduce((s, e) => s + e.idleCash, 0))
+  const totalExpectedProfit = round2(etfs.reduce((s, e) => s + e.totalExpectedProfit, 0))
+
+  return {
+    etfs,
+    totalCapital: strategy.totalCapital,
+    totalDeployed: round2(totalBase + totalGridCapital),
+    totalBase,
+    totalGridCapital,
+    totalIdle,
+    totalCash,
+    totalExpectedProfit,
+    warnings: correlationWarnings(active.map((p) => p.code)),
+    avgCorrelation: avgCorrelation(active.map((p) => p.code)),
+  }
+}
+
+/* ============================== 相关性体检 ============================== */
+export const CORR_ALERT = 0.7
+
+export function correlationWarnings(codes: string[]): PoolWarning[] {
+  const out: PoolWarning[] = []
+  for (let i = 0; i < codes.length; i++) {
+    for (let j = i + 1; j < codes.length; j++) {
+      const c = corrOf(codes[i], codes[j])
+      if (c > CORR_ALERT) {
+        out.push({
+          level: c >= 0.85 ? 'danger' : 'warn',
+          code: codes[i],
+          title: `${ETF_MAP[codes[i]]?.shortName ?? codes[i]} × ${ETF_MAP[codes[j]]?.shortName ?? codes[j]} 相关性 ${c.toFixed(2)}`,
+          detail:
+            '所选标的同向涨跌高度重合，共用资金池容易同时被抽血，建议保留其一或搭配低相关资产。',
+        })
+      }
+    }
+  }
+  return out
+}
+
+export function avgCorrelation(codes: string[]): number {
+  if (codes.length < 2) return 0
+  let sum = 0
+  let n = 0
+  for (let i = 0; i < codes.length; i++) {
+    for (let j = i + 1; j < codes.length; j++) {
+      sum += corrOf(codes[i], codes[j])
+      n++
+    }
+  }
+  return n ? round4(sum / n) : 0
+}
+
+/* ===================== 资金分布压力测试（跌幅档位） ===================== */
+export interface DrawdownBucket {
+  /** 跌幅档位（正数，如 0.05 表示 -5%） */
+  depth: number
+  label: string
+  base: number
+  small: number
+  large: number
+  idle: number
+  /** 该档位下累计已投入占总资金比例 */
+  deployedPct: number
+}
+
+/**
+ * 计算各跌幅档位下的资金分布：
+ * 跌幅 d 时，所有 buyPrice >= P_base*(1-d) 的网格都已触发，
+ * 按档位累计堆叠 base / 小网 / 大网 / 剩余现金。
+ */
+export function buildDrawdownCurve(comp: EtfComputation, steps = 18, span = 0.5): DrawdownBucket[] {
+  const out: DrawdownBucket[] = []
+  const base = comp.meta.refPrice
+  for (let i = 0; i <= steps; i++) {
+    const depth = (span * i) / steps
+    const floorPrice = base * (1 - depth)
+    const small = round2(
+      comp.smallGrids
+        .filter((l) => l.shares > 0 && l.buyPrice >= floorPrice)
+        .reduce((s, l) => s + l.buyAmount + l.buyFee, 0),
+    )
+    const large = round2(
+      comp.largeGrids
+        .filter((l) => l.shares > 0 && l.buyPrice >= floorPrice)
+        .reduce((s, l) => s + l.buyAmount + l.buyFee, 0),
+    )
+    const idle = round2(Math.max(0, comp.cashAmount - small - large))
+    out.push({
+      depth,
+      label: `-${(depth * 100).toFixed(0)}%`,
+      base: comp.baseAmount,
+      small,
+      large,
+      idle,
+      deployedPct: (comp.baseAmount + small + large) / (comp.budget || 1),
+    })
+  }
+  return out
+}
+
+/* ============================ 组合级 KPI 汇总 ============================ */
+export interface KpiSummary {
+  poolAvailable: number
+  poolTotal: number
+  poolUsage: number
+  realizedProfit: number
+  totalFee: number
+  openCost: number
+  openMarketValue: number
+  openPnl: number
+  tradeCount: number
+  pairCount: number
+}
+
+export function computeKpi(
+  strategy: Strategy,
+  matched: MatchResult,
+  available: number,
+  poolTotal: number,
+): KpiSummary {
+  const openCost = round2(matched.openLots.reduce((s, l) => s + l.cost, 0))
+  const openShares: Record<string, number> = {}
+  for (const l of matched.openLots) openShares[l.code] = (openShares[l.code] || 0) + l.shares
+  const openMarketValue = round2(
+    Object.entries(openShares).reduce((s, [code, sh]) => s + sh * (ETF_MAP[code]?.refPrice ?? 0), 0),
+  )
+  return {
+    poolAvailable: available,
+    poolTotal,
+    poolUsage: poolTotal > 0 ? round4((poolTotal - available) / poolTotal) : 0,
+    realizedProfit: matched.realizedProfit,
+    totalFee: matched.totalFee,
+    openCost,
+    openMarketValue,
+    openPnl: round2(openMarketValue - openCost),
+    tradeCount: matched.matches.length + matched.openLots.length,
+    pairCount: matched.matches.length,
+  }
+}

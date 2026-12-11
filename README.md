@@ -1,0 +1,149 @@
+# ETF Grid Lab
+
+A股 / 港股 ETF **大小交叉网格策略生成器 + 实盘记录本**。
+React + TypeScript + Tailwind + ECharts，纯前端可跑（内置 5 只跨资产 ETF 演示数据与相关性矩阵），LocalStorage 持久化，并预留 FastAPI + AKShare 后端适配接口。
+
+```
+npm install
+npm run dev      # 开发：http://127.0.0.1:5273
+npm run build    # 生产构建 → dist/
+npm run preview  # 预览构建产物：http://127.0.0.1:4173
+```
+
+---
+
+## 一、目录结构
+
+```
+etf-grid-lab/
+├── index.html
+├── package.json / tsconfig.json / tailwind.config.js / postcss.config.js / vite.config.ts
+├── db/
+│   └── schema.sql              # SQLite / PostgreSQL 表结构（与 TS 模型一一对应）
+└── src/
+    ├── main.tsx                # 入口
+    ├── App.tsx                 # 布局：左侧 220px 导航 + 右侧顶部 4 KPI + 内容区
+    ├── store.tsx               # 全局状态（策略 / 流水 / 主题）+ 派生计算 + 持久化
+    ├── types.ts                # 全部数据模型（Interface）
+    ├── styles/
+    │   └── index.css           # 双主题 CSS 变量 + 组件类 + 等宽数字
+    ├── lib/
+    │   ├── fee.ts              # 手续费（免5/不免5）、动态底仓公式、默认网格参数、取整
+    │   ├── grid.ts             # 等比小网 / 等差大网 生成引擎、资金占用、抗跌深度
+    │   ├── engine.ts           # 组合测算、相关性体检、跌幅档位压力测试、KPI 汇总
+    │   ├── trade.ts            # 自动配对引擎（FIFO）+ 共用备用金池核算 + 抽水上限
+    │   ├── demoData.ts         # 5 只 ETF 演示数据、相关性矩阵、确定性 K 线生成
+    │   ├── theme.ts            # 主题调色板（红涨绿跌 / 绿涨红跌）
+    │   └── storage.ts          # LocalStorage 实现 + DataPort 后端适配接口
+    ├── components/
+    │   ├── ui.tsx              # Card / Segmented / SliderRow / NumberField / Modal / Toast
+    │   ├── Chart.tsx           # ECharts 封装（主题切换重建、ResizeObserver）
+    │   ├── Sidebar.tsx         # 桌面侧栏 + 移动端底部 Tab
+    │   └── TopBar.tsx          # 顶栏 + 4 个 KPI 概览卡 + 共用池占用条
+    └── pages/
+        ├── GeneratorPage.tsx   # 页面1 组合策略生成器（工作台）
+        ├── OrdersPage.tsx      # 页面2 网格清单 + 券商条件单助手
+        ├── LedgerPage.tsx      # 页面3 实盘记录本 + 共用池流水
+        └── ChartPage.tsx       # 页面4 K线复盘 + 双网预警
+```
+
+---
+
+## 二、核心数据模型（`src/types.ts`）
+
+| 模型 | 关键字段 | 说明 |
+|---|---|---|
+| `EtfMeta` | code, name, market, settlement(T+0/T+1), refPrice, percentile, annualVol, category, lotSize | 标的静态档案 |
+| `FeeConfig` | commission, transferFee, minFiveExempt | 佣金率 / 规费率 / 是否免5 |
+| `GridSpec` | step, count | 单套网格步长与格数 |
+| `GridLevel` | net(small/large), index, buyPrice, sellPrice, shares, buyAmount, sellAmount, buyFee, sellFee, netProfit, status | 一格委托 |
+| `EtfPlan` | code, weightPct, basePct, riskMode, small, large, smallShare, maxPoolShare, enabled | 单标的方案 |
+| `Strategy` | id, capitalMode(shared/standalone), riskMode, totalCapital, sharedPoolTotal, fee, plans | 组合策略 |
+| `Trade` | code, net(base/small/large), side, price, shares, fee, time | 实盘流水 |
+| `PairMatch` | buyTradeId, sellTradeId, shares, buyPrice, sellPrice, netProfit, holdDays | 一买一卖配对结果 |
+| `PoolSnapshot` | poolTotal, occupiedTotal, realizedProfit, available, byCode{occupied,cap,usage}, warnings | 共用池运行时快照 |
+| `DataPort` | listStrategies / saveStrategy / listTrades / saveTrade / getPool / quotes | 后端适配器接口 |
+
+表结构见 `db/schema.sql`（`etf_meta` / `strategy` / `strategy_etf` / `grid_level` / `trade` / `pair_match` / `fee_config` / `pool_state`）。
+
+---
+
+## 三、核心公式（严格按 SPEC 实现）
+
+**手续费**（场内 ETF 免印花税）
+
+```
+免5 开启： fee = round2(amount × (commission + transferFee))
+免5 关闭： fee = round2(max(5, amount × commission) + amount × transferFee)
+```
+
+**动态底仓**（历史估值百分位驱动）
+
+```
+激进： basePct = clamp(70 − 0.6 × percentile, 15, 70) / 100
+保守： basePct = clamp(55 − 0.5 × percentile, 10, 55) / 100
+```
+
+**小网（等比）**：`P[i] = P_base × (1 − step)^i`，卖出价 `P[i] ÷ (1 − step)`
+**大网（等差）**：`diff = P_base × step`，`P[i] = P_base − i × diff`，卖出价 `P[i] + diff`
+
+- 网格预算 = 该标的「非底仓现金」× 小网占比（默认 37.5%）/ 剩余给大网
+- 每格预算等分 → 份数 `floor(perGrid / P[i] / 100) × 100` → 反算金额、双边手续费、单格净利
+- 启用后确认：单格净利 = 卖额 − 卖费 −（买额 + 买费）
+
+**共用备用金池**
+
+```
+池总量 poolTotal = 共用模式 ? 全局设定（0 时自动汇总各标的非底仓现金） : 该标的现金
+occupied[code] = Σ 未平网格买入成本（底仓不计入）
+available      = poolTotal + 已实现利润 − Σ occupied
+单标的抽水上限 cap[code] = poolTotal × maxPoolShare（默认 50%）
+```
+
+- 任一标的网格买入 → 从池扣款；卖出止盈 → 本金 + 利润回流
+- `occupied / cap ≥ 90%` 或池被抽干 → 顶栏 / K线页高亮预警
+- 任意两只相关系数 `> 0.70` → 提示「同向涨跌高度重合，共用资金池容易同时被抽血」
+
+**自动配对**：同一 `(code, net)` 内按时间 FIFO 匹配买入批次，按份数比例分摊双边手续费，得到每对波段净盈亏与持有天数。
+
+---
+
+## 四、内置演示数据
+
+| 代码 | 名称 | 类型 | 结算 | 参考价 | 估值分位 | 年化波动 |
+|---|---|---|---|---|---|---|
+| 513180 | 恒生科技ETF | 高波科技 | T+0 | 0.460 | 2.3% | 32% |
+| 159915 | 创业板ETF | 成长宽基 | T+1 | 2.300 | 3.0% | 26% |
+| 510500 | 中证500ETF | 中盘宽基 | T+1 | 6.540 | 34% | 21% |
+| 510880 | 上证红利ETF | 高股息价值 | T+1 | 3.430 | 75% | 14% |
+| 518880 | 黄金ETF | 商品避险 | T+0 | 5.850 | 80% | 15% |
+
+相关系数矩阵（日收益）：`513180×159915 = 0.72`、`513180×510880 = 0.15`、`513180×518880 = −0.12`、`159915×510500 = 0.78`…
+
+K 线为按标的波动率与估值分位反推漂移项的**确定性模拟序列**（末根收盘价 = 参考价），仅用于演示图表与 BS 点叠加；实盘请接后端真实行情。
+
+---
+
+## 五、后端接入（预留）
+
+`src/lib/storage.ts` 中的 `DataPort` 已定义完整接口，实现后用 `localPort` 替换即可，组件无需改动：
+
+```
+GET  /api/strategies                   -> Strategy[]
+PUT  /api/strategies/:id               -> Strategy
+GET  /api/trades?strategyId=:id        -> Trade[]
+POST /api/trades                       -> Trade
+GET  /api/quotes?codes=513180,159915   -> QuoteSnapshot[]  # AKShare:
+                                       #   fund_etf_hist_em（日K）
+                                       #   index_value_hist_funddb（指数 PE/PB 分位）
+GET  /api/pool/:strategyId             -> PoolSnapshot
+```
+
+---
+
+## 六、口径声明
+
+1. **比例类数字必须带分母**：小网/大网占比按「非底仓现金」分配，页面已同时给出折算到「该标的配额」的百分比，避免把 37.5% 误读为占总资金。
+2. **底仓不占用备用金池**，只有网格买入占用；池余额 = 池总量 + 已实现利润 − 未平网格占用。
+3. **单格净利**为扣双边手续费后的净值，份数取整会带来少量闲置现金（页面单列为「闲置现金/取整残差」）。
+4. 展示的行情与分位为演示数据，非实时报价。

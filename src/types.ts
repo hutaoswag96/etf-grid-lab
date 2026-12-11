@@ -1,0 +1,223 @@
+/* ============================================================================
+ * ETF Grid Lab — 核心数据模型
+ * 与 SPEC 一一对应，可直接映射到 SQLite / PostgreSQL 表结构
+ * ==========================================================================*/
+
+export type Market = 'A' | 'HK'
+export type RiskMode = 'conservative' | 'aggressive'
+export type CapitalMode = 'shared' | 'standalone'
+export type NetKind = 'base' | 'small' | 'large'
+export type Side = 'buy' | 'sell'
+export type ColorScheme = 'cn' | 'us'
+export type Theme = 'light' | 'dark'
+
+/** ETF 静态档案（对应表 etf_meta） */
+export interface EtfMeta {
+  code: string
+  name: string
+  shortName: string
+  market: Market
+  /** T+0 可日内回转，T+1 次日可卖 */
+  settlement: 'T+0' | 'T+1'
+  /** 演示用参考价（元） */
+  refPrice: number
+  /** 指数历史估值百分位 0-100 */
+  percentile: number
+  /** 年化波动率（0-1） */
+  annualVol: number
+  category: string
+  /** 跟踪指数名 */
+  indexName: string
+  /** 每手份数：A股 100，港股 ETF 亦按 100 演示 */
+  lotSize: number
+}
+
+/** 费率配置（对应表 fee_config） */
+export interface FeeConfig {
+  /** 佣金率，如 0.00008 = 万0.8 */
+  commission: number
+  /** 过户费/规费比例，默认 0，如 0.00002 */
+  transferFee: number
+  /** 免5：true 时无 5 元下限 */
+  minFiveExempt: boolean
+}
+
+/** 单套网格参数 */
+export interface GridSpec {
+  /** 步长（小数，如 0.018 = 1.8%） */
+  step: number
+  /** 格数 */
+  count: number
+}
+
+/** 网格档位（对应表 grid_level） */
+export interface GridLevel {
+  id: string
+  code: string
+  net: 'small' | 'large'
+  index: number
+  buyPrice: number
+  sellPrice: number
+  shares: number
+  buyAmount: number
+  sellAmount: number
+  buyFee: number
+  sellFee: number
+  /** 单格配对净利（扣双边手续费） */
+  netProfit: number
+  /** 单格收益率 */
+  netReturn: number
+  status: 'pending' | 'bought'
+}
+
+/** 单标的策略方案（对应表 strategy_etf） */
+export interface EtfPlan {
+  code: string
+  /** 预算权重 %（同组合内归一化前） */
+  weightPct: number
+  /** 动态底仓比例 0-1 */
+  basePct: number
+  riskMode: RiskMode
+  small: GridSpec
+  large: GridSpec
+  /** 小网占「非底仓现金」比例 0-1（0.35~0.40） */
+  smallShare: number
+  /** 单标的可占用共用池上限比例 0-1（默认 0.5） */
+  maxPoolShare: number
+  /** 是否启用 */
+  enabled: boolean
+}
+
+/** 策略组合（对应表 strategy） */
+export interface Strategy {
+  id: string
+  name: string
+  createdAt: string
+  updatedAt: string
+  capitalMode: CapitalMode
+  riskMode: RiskMode
+  totalCapital: number
+  /** 全局备用金总量（共用池）。0 表示按各标现金自动汇总 */
+  sharedPoolTotal: number
+  fee: FeeConfig
+  plans: EtfPlan[]
+  note?: string
+}
+
+/** 实盘交易（对应表 trade） */
+export interface Trade {
+  id: string
+  strategyId: string
+  code: string
+  net: NetKind
+  side: Side
+  price: number
+  shares: number
+  /** 实收手续费（用户录入，可覆盖理论值） */
+  fee: number
+  time: string
+  note?: string
+}
+
+/** 配对结果（一买一卖 = 一个波段） */
+export interface PairMatch {
+  id: string
+  code: string
+  net: NetKind
+  buyTradeId: string
+  sellTradeId: string
+  shares: number
+  buyPrice: number
+  sellPrice: number
+  buyFeeShare: number
+  sellFeeShare: number
+  grossProfit: number
+  netProfit: number
+  netReturn: number
+  holdDays: number
+  closedAt: string
+}
+
+/** 共用池运行时状态 */
+export interface PoolSnapshot {
+  mode: CapitalMode
+  poolTotal: number
+  occupiedTotal: number
+  realizedProfit: number
+  available: number
+  byCode: Record<string, { occupied: number; cap: number; realizedProfit: number; available: number; usage: number }>
+  warnings: PoolWarning[]
+}
+
+export interface PoolWarning {
+  level: 'info' | 'warn' | 'danger'
+  code?: string
+  title: string
+  detail: string
+}
+
+/** 相关性矩阵：corr[a][b] */
+export type CorrelationMatrix = Record<string, Record<string, number>>
+
+/** 单标的完整测算结果 */
+export interface EtfComputation {
+  code: string
+  meta: EtfMeta
+  /** 该标的预算（总资金 * 归一化权重） */
+  budget: number
+  basePct: number
+  baseAmount: number
+  cashAmount: number
+  smallBudget: number
+  largeBudget: number
+  /** 生效的小网步长 / 格数 */
+  smallStep: number
+  smallCount: number
+  /** 生效的大网步长 / 格数 */
+  largeStep: number
+  largeCount: number
+  smallGrids: GridLevel[]
+  largeGrids: GridLevel[]
+  smallCapitalUsed: number
+  largeCapitalUsed: number
+  idleCash: number
+  /** 大网最低触发价对应的最大抗跌深度（正数，如 0.28） */
+  maxDrawdownDepth: number
+  /** 单格平均净利（小/大） */
+  smallAvgNet: number
+  largeAvgNet: number
+  /** 满铺总预估净利 */
+  totalExpectedProfit: number
+}
+
+/* ------------------------------ 后端接口预留 ----------------------------- */
+/** 后端适配器（FastAPI + AKShare / SQLite）实现该接口即可无缝替换 LocalStorage */
+export interface DataPort {
+  listStrategies(): Promise<Strategy[]>
+  saveStrategy(s: Strategy): Promise<void>
+  deleteStrategy(id: string): Promise<void>
+  listTrades(strategyId: string): Promise<Trade[]>
+  saveTrade(t: Trade): Promise<void>
+  deleteTrade(id: string): Promise<void>
+  getPool(strategyId: string): Promise<PoolSnapshot | null>
+  savePool(strategyId: string, p: PoolSnapshot): Promise<void>
+  /** 行情：实时净值 / 近1年日K / 波动率 / PE-PB 百分位 */
+  quotes?(codes: string[]): Promise<QuoteSnapshot[]>
+}
+
+export interface QuoteSnapshot {
+  code: string
+  price: number
+  percentile: number
+  annualVol: number
+  kline: KBar[]
+}
+
+export interface KBar {
+  date: string
+  open: number
+  close: number
+  low: number
+  high: number
+  volume: number
+}

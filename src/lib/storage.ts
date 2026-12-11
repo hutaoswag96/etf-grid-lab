@@ -1,0 +1,137 @@
+import type { DataPort, PoolSnapshot, Strategy, Trade } from '../types'
+import { makePlan } from './engine'
+import { CLASSIC_TEMPLATE } from './demoData'
+
+const K_STRATEGY = 'etf-grid-lab:strategy:v1'
+const K_TRADES = 'etf-grid-lab:trades:v1'
+const K_UI = 'etf-grid-lab:ui:v1'
+
+/* ============================== 默认策略 ============================== */
+export function createDefaultStrategy(): Strategy {
+  const plans = CLASSIC_TEMPLATE.map((code, i) => makePlan(code, 'aggressive', [40, 35, 25][i] ?? 33))
+  const totalCapital = 200000
+  return {
+    id: 'stg-default',
+    name: '低相关互补经典组合',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    capitalMode: 'shared',
+    riskMode: 'aggressive',
+    totalCapital,
+    sharedPoolTotal: 0, // 0 = 按各标的非底仓现金自动汇总
+    fee: { commission: 0.00008, transferFee: 0, minFiveExempt: true },
+    plans,
+    note: '恒生科技 + 上证红利 + 黄金，低相关互补，最大化共用备用金周转率',
+  }
+}
+
+/* ============================ 持久化实现 ============================ */
+export const storage = {
+  loadStrategy(): Strategy {
+    try {
+      const raw = localStorage.getItem(K_STRATEGY)
+      if (!raw) return createDefaultStrategy()
+      const parsed = JSON.parse(raw) as Strategy
+      if (!parsed.plans?.length) return createDefaultStrategy()
+      return parsed
+    } catch {
+      return createDefaultStrategy()
+    }
+  },
+  saveStrategy(s: Strategy) {
+    try {
+      localStorage.setItem(K_STRATEGY, JSON.stringify(s))
+    } catch (e) {
+      console.warn('[storage] saveStrategy failed', e)
+    }
+  },
+  loadTrades(): Trade[] {
+    try {
+      const raw = localStorage.getItem(K_TRADES)
+      if (!raw) return []
+      const arr = JSON.parse(raw) as Trade[]
+      return Array.isArray(arr) ? arr : []
+    } catch {
+      return []
+    }
+  },
+  saveTrades(t: Trade[]) {
+    try {
+      localStorage.setItem(K_TRADES, JSON.stringify(t))
+    } catch (e) {
+      console.warn('[storage] saveTrades failed', e)
+    }
+  },
+  loadUi<T>(fallback: T): T {
+    try {
+      const raw = localStorage.getItem(K_UI)
+      if (!raw) return fallback
+      return { ...fallback, ...(JSON.parse(raw) as T) }
+    } catch {
+      return fallback
+    }
+  },
+  saveUi(ui: unknown) {
+    try {
+      localStorage.setItem(K_UI, JSON.stringify(ui))
+    } catch {
+      /* ignore */
+    }
+  },
+  resetAll() {
+    localStorage.removeItem(K_STRATEGY)
+    localStorage.removeItem(K_TRADES)
+  },
+}
+
+/**
+ * 预留后端适配器：后端 FastAPI + AKShare + SQLite 时实现同名接口后替换即可。
+ * 前端所有读写都走这个接口，切换后端不改组件。
+ */
+export const localPort: DataPort = {
+  async listStrategies() {
+    return [storage.loadStrategy()]
+  },
+  async saveStrategy(s) {
+    storage.saveStrategy(s)
+  },
+  async deleteStrategy() {
+    localStorage.removeItem(K_STRATEGY)
+  },
+  async listTrades() {
+    return storage.loadTrades()
+  },
+  async saveTrade(t) {
+    const all = storage.loadTrades().filter((x) => x.id !== t.id)
+    all.push(t)
+    storage.saveTrades(all)
+  },
+  async deleteTrade(id) {
+    storage.saveTrades(storage.loadTrades().filter((x) => x.id !== id))
+  },
+  async getPool(strategyId) {
+    const raw = localStorage.getItem(`etf-grid-lab:pool:${strategyId}`)
+    return raw ? (JSON.parse(raw) as PoolSnapshot) : null
+  },
+  async savePool(strategyId, p) {
+    localStorage.setItem(`etf-grid-lab:pool:${strategyId}`, JSON.stringify(p))
+  },
+}
+
+/**
+ * 后端接口约定（供 FastAPI 实现）：
+ *   GET  /api/strategies                 -> Strategy[]
+ *   PUT  /api/strategies/:id             -> Strategy
+ *   GET  /api/trades?strategyId=xx       -> Trade[]
+ *   POST /api/trades                     -> Trade
+ *   GET  /api/quotes?codes=513180,159915 -> QuoteSnapshot[]（AKShare: fund_etf_hist_em / index_value_hist_funddb）
+ *   GET  /api/pool/:strategyId           -> PoolSnapshot
+ */
+export const API_SCHEMA = {
+  strategies: 'GET /api/strategies',
+  saveStrategy: 'PUT /api/strategies/:id',
+  trades: 'GET /api/trades?strategyId=:id',
+  addTrade: 'POST /api/trades',
+  quotes: 'GET /api/quotes?codes=:list',
+  pool: 'GET /api/pool/:id',
+}
