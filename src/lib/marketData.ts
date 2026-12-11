@@ -1,4 +1,5 @@
 import type { KBar } from '../types'
+import { searchCatalog } from './etfCatalog'
 
 /* ============================================================================
  * 行情数据服务
@@ -36,12 +37,42 @@ export function guessT0(code: string, name = ''): boolean {
 
 /** 按名称猜资产类别（用于首次抓取时初始化） */
 export function guessCategory(code: string, name = ''): '高波科技' | '成长宽基' | '中盘宽基' | '红利价值' | '商品避险' | '债券' {
+  // 黄金股 / 矿业股是权益，不是商品期货
+  if (/黄金股|金矿|矿业/i.test(name)) return '成长宽基'
   if (/黄金|白银|原油|豆粕|有色|商品|能源化工/i.test(name)) return '商品避险'
   if (/国债|债券|信用|短融|城投|政金/i.test(name)) return '债券'
-  if (/红利|价值|低波|高股息/i.test(name)) return '红利价值'
+  if (/红利|价值|低波|高股息|银行|保险|公用|电力|煤炭|公路|港口|水务/i.test(name)) return '红利价值'
   if (/半导体|芯片|科技|科创|人工智能|云计算|游戏|创新药|纳斯达克|标普|恒生科技/i.test(name)) return '高波科技'
   if (/中证500|中证1000|中盘|创业板|成长/i.test(name) || code.startsWith('1599')) return '中盘宽基'
   return '成长宽基'
+}
+
+/** 基金公司后缀，用于把「证券ETF国泰」清洗成「证券ETF」 */
+const FUND_HOUSE =
+  /(华夏|华泰柏瑞|易方达|国泰|南方|嘉实|广发|富国|汇添富|博时|天弘|鹏华|招商|华安|工银瑞信|工银|平安|建信|银华|万家|国联安|景顺长城|中银|中欧|大成|海富通|华宝|西部利得|永赢|国投瑞银|浦银安盛|方正富邦|申万菱信|中信保诚|兴证全球|交银施罗德|摩根士丹利|摩根|泰康|人保|新华|融通|长城|长信|诺安|前海开源|金鹰|浙商|东财|华富|中金|国寿安保|华商|民生加银|中加|德邦|红土|恒生前海|兴银|东吴|汇安|蜂巢|惠升|尚正|天治|益民|九泰|国金|华润元大|中信建投|山西|湘财|财通|东方|光大|富荣|金信|中航|国海富兰克林|汇丰晋信|上投摩根|太平|华泰证券资管)$/
+
+/** 去掉基金公司后缀与括号注释，得到列表用的短名 */
+export function cleanEtfName(raw: string, code = ''): string {
+  const cleaned = String(raw || '')
+    .replace(/\(.*\)|（.*）/g, '')
+    .replace(FUND_HOUSE, '')
+    .trim()
+  if (!cleaned) return code ? `ETF ${code}` : 'ETF'
+  return cleaned.length > 10 ? cleaned.slice(0, 10) : cleaned
+}
+
+export interface EtfSearchItem {
+  code: string
+  /** 接口返回的原始名，可能带基金公司后缀 */
+  name: string
+  /** 清洗后的短名 */
+  shortName: string
+  secid: string
+  category: '高波科技' | '成长宽基' | '中盘宽基' | '红利价值' | '商品避险' | '债券'
+  /** remote=在线搜索命中，local=本地名册兜底 */
+  source: 'remote' | 'local'
+  /** 本地名册命中时的提示（例如该标的可能停牌/改名） */
+  note?: string
 }
 
 export interface QuoteData {
@@ -200,6 +231,12 @@ const EM_KLINE = (secid: string, lmt: number) =>
 
 const TX_KLINE = (symbol: string, lmt: number) =>
   `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${symbol},day,,,${lmt},qfq`
+
+/** 东方财富代码/名称联想搜索（支持中文、拼音首字母、部分代码） */
+const EM_SEARCH = (kw: string, count = 20) =>
+  `https://searchapi.eastmoney.com/api/suggest/get?input=${encodeURIComponent(
+    kw,
+  )}&type=14&token=D43BF722C8E33BDC906FB84D85E326E8&count=${count}`
 
 /* ------------------------------ 解析器 ------------------------------ */
 function pickRealtime(j: any, code: string): QuoteData {
@@ -470,4 +507,149 @@ export function pearson(a?: SeriesData, b?: SeriesData): number | null {
   }
   if (dx <= 0 || dy <= 0) return null
   return Number((num / Math.sqrt(dx * dy)).toFixed(3))
+}
+
+/* ------------------------------ 模糊搜索 ------------------------------ */
+/** 是否沪深场内 ETF：6 位代码 + 沪(1)/深(0) 市场 + 名称含 ETF */
+function isAshareEtf(row: any): boolean {
+  const code = String(row?.Code ?? '')
+  if (!/^\d{6}$/.test(code)) return false
+  const mkt = String(row?.QuoteID ?? '').split('.')[0]
+  if (mkt !== '1' && mkt !== '0') return false
+  return /ETF/i.test(String(row?.Name ?? ''))
+}
+
+function pickSearch(j: any): EtfSearchItem[] {
+  const rows = j?.QuotationCodeTable?.Data ?? j?.Data ?? []
+  if (!Array.isArray(rows)) return []
+  const seen = new Set<string>()
+  const out: EtfSearchItem[] = []
+  for (const r of rows) {
+    if (!isAshareEtf(r)) continue
+    const code = String(r.Code)
+    if (seen.has(code)) continue
+    seen.add(code)
+    const mkt = String(r.QuoteID).split('.')[0]
+    const name = String(r.Name)
+    out.push({
+      code,
+      name,
+      shortName: cleanEtfName(name, code),
+      secid: `${mkt}.${code}`,
+      category: guessCategory(code, name),
+      source: 'remote',
+    })
+  }
+  return out.slice(0, 12)
+}
+
+/**
+ * 中文 / 拼音 / 代码片段 → ETF 候选列表。
+ * 依次尝试：腾讯联想（浏览器可直连）→ 东财搜索 JSONP → 自建代理 → 本地静态名册。
+ */
+export async function searchEtf(
+  keyword: string,
+): Promise<{ items: EtfSearchItem[]; source: 'remote' | 'local'; note?: string }> {
+  const kw = keyword.trim()
+  if (!kw) return { items: [], source: 'local' }
+
+  const localOf = (): EtfSearchItem[] =>
+    searchCatalog(kw).map<EtfSearchItem>((e) => ({
+      code: e.code,
+      name: e.name,
+      shortName: cleanEtfName(e.name, e.code),
+      secid: `1.${e.code}`,
+      category: e.category,
+      source: 'local',
+    }))
+
+  /** 在线结果为主，本地名册补足（拼音短词在线结果常偏少） */
+  const merge = (remote: EtfSearchItem[]): EtfSearchItem[] => {
+    const seen = new Set(remote.map((i) => i.code))
+    const extra = localOf().filter((i) => !seen.has(i.code))
+    return [...remote, ...extra].slice(0, 14)
+  }
+
+  const tencent = await searchTencentSuggest(kw)
+  if (tencent.length) return { items: merge(tencent), source: 'remote' }
+
+  try {
+    const j = await jsonp(EM_SEARCH(kw), 'cb', 8000)
+    const items = pickSearch(j)
+    if (items.length) return { items: merge(items), source: 'remote' }
+  } catch {
+    /* 落到下一层 */
+  }
+
+  try {
+    const j = await viaProxy(EM_SEARCH(kw), (x) => x, 10000)
+    const items = pickSearch(j)
+    if (items.length) return { items: merge(items), source: 'remote' }
+  } catch {
+    /* 落到下一层 */
+  }
+
+  const local = localOf()
+  return {
+    items: local,
+    source: 'local',
+    note: local.length ? '搜索服务不可达，已用本地名册匹配（行情仍会实时抓取）' : '未找到匹配的 ETF',
+  }
+}
+
+/**
+ * 腾讯联想搜索：`smartbox.gtimg.cn/s3?q=中文` 返回一段 `v_hint="sh~513180~恒生科技ETF华夏~hskjetfhx~QDII-ETF^..."`
+ * 用 script 注入读取全局变量即可，不受 CORS 限制（实测浏览器可直连）。
+ */
+function searchTencentSuggest(keyword: string, timeout = 8000): Promise<EtfSearchItem[]> {
+  return new Promise((resolve) => {
+    const w = window as any
+    const script = document.createElement('script')
+    let done = false
+    const finish = (items: EtfSearchItem[]) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      script.remove()
+      try {
+        delete w.v_hint
+      } catch {
+        w.v_hint = undefined
+      }
+      resolve(items)
+    }
+    const timer = setTimeout(() => finish([]), timeout)
+    script.onload = () => finish(parseTencentHint(w.v_hint))
+    script.onerror = () => finish([])
+    w.v_hint = undefined
+    script.src = `https://smartbox.gtimg.cn/s3/?q=${encodeURIComponent(keyword)}&t=all&c=1`
+    document.head.appendChild(script)
+  })
+}
+
+function parseTencentHint(raw: any): EtfSearchItem[] {
+  const text = String(raw ?? '')
+  if (!text) return []
+  const seen = new Set<string>()
+  const out: EtfSearchItem[] = []
+  for (const line of text.split('^')) {
+    const f = line.split('~')
+    if (f.length < 5) continue
+    const [mkt, code, name, , type] = f
+    if (!/^\d{6}$/.test(code)) continue
+    if (!/^(sh|sz)$/.test(mkt)) continue
+    // 只留场内 ETF：类型为 ETF / QDII-ETF / LOF(ETF) 之类
+    if (!/ETF/i.test(type)) continue
+    if (seen.has(code)) continue
+    seen.add(code)
+    out.push({
+      code,
+      name,
+      shortName: cleanEtfName(name, code),
+      secid: `${mkt === 'sh' ? 1 : 0}.${code}`,
+      category: guessCategory(code, name),
+      source: 'remote',
+    })
+  }
+  return out.slice(0, 12)
 }

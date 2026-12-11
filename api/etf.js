@@ -12,11 +12,13 @@
  */
 
 const ALLOW_HOSTS = [
+  'searchapi.eastmoney.com',
   'push2.eastmoney.com',
   'push2his.eastmoney.com',
   'quote.eastmoney.com',
   'web.ifzq.gtimg.cn',
   'qt.gtimg.cn',
+  'smartbox.gtimg.cn',
   'money.finance.sina.com.cn',
 ]
 

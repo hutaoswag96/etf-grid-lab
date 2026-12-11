@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Loader2,
   Plus,
+  CornerDownLeft,
   RefreshCw,
   Search,
   ServerCog,
@@ -15,7 +16,7 @@ import { useStore } from '../store'
 import type { EtfCategory, EtfMeta } from '../types'
 import { Modal, NumberField, Segmented, Select, Badge } from './ui'
 import { BUILTIN_ETFS, CATEGORIES, CATEGORY_VOL, ETF_MAP } from '../lib/etfRegistry'
-import { getProxy, setProxy } from '../lib/marketData'
+import { getProxy, searchEtf, setProxy, type EtfSearchItem } from '../lib/marketData'
 
 const SETTLE_OPTS = [
   { value: 'T+1', label: 'T+1' },
@@ -34,8 +35,13 @@ export function AddEtfModal({
   onEdit?: (code: string) => void
 }) {
   const { strategy, addCustomEtf, editEtf, queryAddEtf, refreshQuotes, setUi } = useStore()
-  const [code, setCode] = useState('')
+  const [kw, setKw] = useState('')
   const [loading, setLoading] = useState(false)
+  const [searching, setSearching] = useState(false)
+  const [cands, setCands] = useState<EtfSearchItem[]>([])
+  const [candSrc, setCandSrc] = useState<'remote' | 'local' | null>(null)
+  const [candNote, setCandNote] = useState<string | null>(null)
+  const [hi, setHi] = useState(0)
   const [syncing, setSyncing] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const [result, setResult] = useState<EtfMeta | null>(null)
@@ -60,9 +66,12 @@ export function AddEtfModal({
     setLoading(false)
     setProxyOpen(false)
     setManualOpen(Boolean(editCode))
+    setCands([])
+    setCandSrc(null)
+    setCandNote(null)
     if (editCode) {
       const m = ETF_MAP[editCode]
-      setCode(editCode)
+      setKw(editCode)
       if (m) {
         setForm({
           code: m.code,
@@ -74,7 +83,7 @@ export function AddEtfModal({
         })
       }
     } else {
-      setCode('')
+      setKw('')
       setForm({ code: '', name: '', settlement: 'T+1', refPrice: 1, percentile: 50, category: '成长宽基' })
       setTimeout(() => inputRef.current?.focus(), 80)
     }
@@ -82,10 +91,46 @@ export function AddEtfModal({
 
   const isEditing = Boolean(editCode)
 
+  // 输入联想：中文 / 拼音 / 代码片段都走搜索，命中后一键抓行情
+  useEffect(() => {
+    if (!open || editCode) return
+    const q = kw.trim()
+    setHi(0)
+    if (!q || /^\d{6}$/.test(q)) {
+      setCands([])
+      setCandSrc(null)
+      setCandNote(null)
+      setSearching(false)
+      return
+    }
+    let alive = true
+    setSearching(true)
+    setCandNote(null)
+    const timer = setTimeout(async () => {
+      const r = await searchEtf(q)
+      if (!alive) return
+      setCands(r.items)
+      setCandSrc(r.source)
+      setCandNote(
+        r.items.length
+          ? r.source === 'local'
+            ? r.note ?? null
+            : null
+          : `没搜到「${q}」相关的 ETF，可换「证券」「红利」「恒生科技」这类关键词，或直接输入 6 位代码`,
+      )
+      setSearching(false)
+    }, 320)
+    return () => {
+      alive = false
+      clearTimeout(timer)
+      setSearching(false)
+    }
+  }, [kw, open, editCode])
+
   const runQuery = async (raw?: string) => {
-    const target = (raw ?? code).replace(/\D/g, '')
+    const target = (raw ?? kw).replace(/\D/g, '')
     if (!/^\d{6}$/.test(target)) {
-      setErr('请输入 6 位 ETF 代码，如 588000 / 512880 / 159949')
+      setErr('请先选中一个候选标的，或输入 6 位 ETF 代码')
       setManualOpen(true)
       setForm((f) => ({ ...f, code: target }))
       return
@@ -93,11 +138,14 @@ export function AddEtfModal({
     setLoading(true)
     setErr(null)
     setResult(null)
+    setCands([])
+    setCandSrc(null)
+    setCandNote(null)
     const r = await queryAddEtf(target)
     setLoading(false)
     if (r.ok && r.meta) {
       setResult(r.meta)
-      setCode(target)
+      setKw(target)
       setUi({ activeCode: target })
       const m = r.meta
       setForm({
@@ -123,7 +171,7 @@ export function AddEtfModal({
   }
 
   const submitManual = () => {
-    const c = form.code.trim() || code
+    const c = form.code.trim() || kw.replace(/\D/g, '')
     if (!/^\d{6}$/.test(c)) {
       setErr('ETF 代码应为 6 位数字')
       return
@@ -167,7 +215,7 @@ export function AddEtfModal({
       open={open}
       onClose={onClose}
       width={620}
-      title={isEditing ? `编辑标的 ${editCode}` : '添加标的 · 输入代码自动抓取行情'}
+      title={isEditing ? `编辑标的 ${editCode}` : '添加标的 · 代码或中文名自动抓行情'}
       footer={
         <>
           <button className="btn" onClick={onClose}>
@@ -187,38 +235,105 @@ export function AddEtfModal({
           <div className="flex items-stretch gap-2">
             <input
               ref={inputRef}
-              className="input mono text-[15px] tracking-[0.14em]"
-              style={{ height: 36, flex: 1 }}
-              placeholder="输入 6 位 ETF 代码，如 588000"
-              inputMode="numeric"
-              maxLength={6}
-              value={code}
+              className="input"
+              style={{
+                height: 36,
+                flex: 1,
+                letterSpacing: /^[\d\s]*$/.test(kw) ? '0.12em' : undefined,
+                fontFamily: /^[\d\s]*$/.test(kw) ? 'var(--mono, ui-monospace)' : undefined,
+              }}
+              placeholder="输入代码或中文名，如 588000 / 证券 / 恒生科技"
+              maxLength={16}
+              value={kw}
               onChange={(e) => {
-                setCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                setKw(e.target.value.slice(0, 16))
                 setErr(null)
                 setResult(null)
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !loading) runQuery()
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault()
+                  if (cands.length) setHi((i) => Math.min(cands.length - 1, i + 1))
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault()
+                  if (cands.length) setHi((i) => Math.max(0, i - 1))
+                } else if (e.key === 'Enter' && !loading) {
+                  const pick = cands[hi]
+                  runQuery(pick ? pick.code : undefined)
+                }
               }}
             />
             <button
               className="btn btn-primary"
               style={{ height: 36, minWidth: 116, justifyContent: 'center' }}
-              disabled={loading || code.length !== 6}
-              onClick={() => runQuery()}
+              disabled={loading || (!cands[hi] && kw.replace(/\D/g, '').length !== 6)}
+              onClick={() => runQuery(cands[hi] ? cands[hi].code : undefined)}
             >
               {loading ? <Loader2 size={13} className="animate-spin" /> : <Search size={13} />}
-              {loading ? '抓取行情…' : '查询并添加'}
+              {loading ? '抓取行情…' : cands[hi] ? `添加 ${cands[hi].code}` : '查询并添加'}
             </button>
           </div>
+
+          {/* 搜索候选（中文 / 拼音 / 代码片段） */}
+          {(searching || cands.length > 0 || candNote) && (
+            <div
+              className="mt-1.5 rounded-[7px] overflow-hidden"
+              style={{ border: '1px solid var(--border)', background: 'var(--bg)' }}
+            >
+              {searching && (
+                <div className="px-2.5 py-2 text-[11px] muted flex items-center gap-1.5">
+                  <Loader2 size={11} className="animate-spin" /> 正在搜索「{kw.trim()}」…
+                </div>
+              )}
+              {!searching && cands.length > 0 && (
+                <div className="max-h-[232px] overflow-auto">
+                  {cands.map((c, i) => (
+                    <button
+                      key={c.code}
+                      type="button"
+                      disabled={loading}
+                      className="w-full flex items-center gap-2 px-2.5 py-[7px] text-left"
+                      style={{
+                        background: i === hi ? 'var(--hover)' : 'transparent',
+                        boxShadow: i === hi ? 'inset 2px 0 0 var(--base)' : 'none',
+                        borderBottom: i < cands.length - 1 ? '1px solid var(--border)' : 'none',
+                      }}
+                      onMouseMove={() => hi !== i && setHi(i)}
+                      onClick={() => runQuery(c.code)}
+                      title={`${c.code} ${c.name}`}
+                    >
+                      <span className="mono text-[11.5px] shrink-0" style={{ color: 'var(--text)' }}>
+                        {c.code}
+                      </span>
+                      <span className="text-[12px] truncate flex-1 min-w-0">{c.shortName}</span>
+                      <span className="text-[10px] muted shrink-0">{c.category}</span>
+                      {inPlans(c.code) && (
+                        <span className="chip shrink-0" style={{ background: 'var(--base-bg)', color: 'var(--base)' }}>
+                          已在组合
+                        </span>
+                      )}
+                      <CornerDownLeft size={10} className="muted shrink-0" />
+                    </button>
+                  ))}
+                </div>
+              )}
+              {!searching && candNote && (
+                <div
+                  className="px-2.5 py-1.5 text-[10px] muted leading-relaxed"
+                  style={{ borderTop: cands.length ? '1px solid var(--border)' : 'none' }}
+                >
+                  {candNote}
+                </div>
+              )}
+            </div>
+          )}
           {syncing && (
             <div className="flex items-center gap-1.5 text-[10.5px] mt-1.5" style={{ color: 'var(--muted)' }}>
               <Loader2 size={11} className="animate-spin" /> 正在把组合内其他标的同步为真实行情（用于计算真实相关系数）…
             </div>
           )}
           <div className="text-[10.5px] muted mt-1.5 leading-relaxed">
-            自动识别交易所（5/6 → 上海 sh、0/1/3 → 深圳 sz），自动判断跨境 / 商品 / 债券 ETF 的 T+0；按近 250 日收益算年化波动率，按近 1 年 / 3 年价格区间算估值分位。
+            支持 <b>代码</b>（588000）、<b>中文</b>（证券 / 红利 / 恒生科技）、<b>拼音简写</b>（zq / hs）模糊搜索：↑↓ 选择、回车添加。选中后自动识别交易所与 T+0，按近 250 日收益算年化波动率，按近 1 年 / 3 年价格区间算估值分位。
           </div>
 
           {/* 成功结果 */}
@@ -317,10 +432,7 @@ export function AddEtfModal({
                 key={m.code}
                 className="btn h-7 text-[11px]"
                 disabled={loading}
-                onClick={() => {
-                  setCode(m.code)
-                  runQuery(m.code)
-                }}
+                onClick={() => runQuery(m.code)}
                 title={inPlans(m.code) ? '已在组合，点击刷新行情' : '抓取真实行情并加入'}
               >
                 {loading ? (
