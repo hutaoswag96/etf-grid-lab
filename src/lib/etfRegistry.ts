@@ -203,7 +203,8 @@ export function listCustom(): EtfMeta[] {
 
 /** 新增自定义 ETF（同代码覆盖，返回最终 meta） */
 export function registerEtf(meta: EtfMeta): EtfMeta {
-  const finalMeta: EtfMeta = { ...meta, custom: true }
+  // custom 决定是否出现在「手动录入的标的」：自动抓取行情建档的标的不算手动
+  const finalMeta: EtfMeta = { ...meta, custom: meta.custom ?? true }
   ETF_MAP[finalMeta.code] = finalMeta
   const idx = customEtfs.findIndex((m) => m.code === finalMeta.code)
   if (idx >= 0) customEtfs[idx] = finalMeta
