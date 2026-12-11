@@ -3,6 +3,8 @@
 A股 / 港股 ETF **大小交叉网格策略生成器 + 实盘记录本**。
 React + TypeScript + Tailwind + ECharts，纯前端可跑（内置 5 只跨资产 ETF 演示数据与相关性矩阵），LocalStorage 持久化，并预留 FastAPI + AKShare 后端适配接口。
 
+**在线演示：** https://hutaoswag96.github.io/etf-grid-lab/ ｜ 推送 `main` 即由 GitHub Actions 自动构建部署到 Pages。
+
 ```
 npm install
 npm run dev      # 开发：http://127.0.0.1:5273
