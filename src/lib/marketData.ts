@@ -41,7 +41,7 @@ export function guessCategory(code: string, name = ''): '高波科技' | '成长
   if (/黄金股|金矿|矿业/i.test(name)) return '成长宽基'
   if (/黄金|白银|原油|豆粕|有色|商品|能源化工/i.test(name)) return '商品避险'
   if (/国债|债券|信用|短融|城投|政金/i.test(name)) return '债券'
-  if (/红利|价值|低波|高股息|银行|保险|公用|电力|煤炭|公路|港口|水务/i.test(name)) return '红利价值'
+  if (/红利|价值|低波|高股息|银行|公用|电力|煤炭|公路|港口|水务/i.test(name)) return '红利价值'
   if (/半导体|芯片|科技|科创|人工智能|云计算|游戏|创新药|纳斯达克|标普|恒生科技/i.test(name)) return '高波科技'
   if (/中证500|中证1000|中盘|创业板|成长/i.test(name) || code.startsWith('1599')) return '中盘宽基'
   return '成长宽基'
