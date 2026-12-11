@@ -236,11 +236,17 @@ export function removeCustomEtf(code: string) {
 }
 
 /** 把拉取到的真实行情写入注册表（并持久化序列与元数据） */
+/** 去掉基金公司后缀，得到便于列表展示的短名 */
+const FUND_HOUSE = /(华夏|华泰柏瑞|易方达|国泰|南方|嘉实|广发|富国|汇添富|博时|天弘|鹏华|招商|华安|工银瑞信|工银|平安|建信|银华|万家|国联安|景顺长城|中银|中欧|大成|海富通|华宝|西部利得|永赢|国投瑞银|浦银安盛|方正富邦|申万菱信|中信保诚|兴证全球|交银施罗德|摩根|泰康|人保|新华|融通|长城|长信|诺安|前海开源|金鹰|浙商|东财|华富|摩根士丹利|中金|国寿安保)$/
+
 export function applySeries(data: SeriesData): EtfMeta {
   saveSeries(data.code, data)
-  const cleanName = (data.name || '').replace(/\(.*\)|（.*）/g, '').trim()
+  const cleanName = (data.name || '')
+    .replace(/\(.*\)|（.*）/g, '')
+    .replace(FUND_HOUSE, '')
+    .trim()
   const shortName = cleanName || `ETF ${data.code}`
-  const short = cleanName ? (cleanName.length > 9 ? cleanName.slice(0, 9) : cleanName) : `ETF ${data.code}`
+  const short = cleanName ? (cleanName.length > 10 ? cleanName.slice(0, 10) : cleanName) : `ETF ${data.code}`
   const patch: Partial<EtfMeta> = {
     name: data.name,
     shortName: short,
