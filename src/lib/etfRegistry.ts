@@ -1,4 +1,5 @@
 import type { CorrelationMatrix, EtfCategory, EtfMeta } from '../types'
+import { getSeries, guessCategory, guessT0, pearson, saveSeries, type SeriesData } from './marketData'
 
 /* ============================================================================
  * ETF 元数据注册中心
@@ -234,11 +235,71 @@ export function removeCustomEtf(code: string) {
   notify()
 }
 
+/** 把拉取到的真实行情写入注册表（并持久化序列与元数据） */
+export function applySeries(data: SeriesData): EtfMeta {
+  saveSeries(data.code, data)
+  const cleanName = (data.name || '').replace(/\(.*\)|（.*）/g, '').trim()
+  const shortName = cleanName || `ETF ${data.code}`
+  const short = cleanName ? (cleanName.length > 9 ? cleanName.slice(0, 9) : cleanName) : `ETF ${data.code}`
+  const patch: Partial<EtfMeta> = {
+    name: data.name,
+    shortName: short,
+    refPrice: data.price,
+    prevClose: data.prevClose,
+    percentile: data.pct1y,
+    pct3y: data.pct3y,
+    annualVol: data.vol1y,
+    settlement: guessT0(data.code, data.name) ? 'T+0' : 'T+1',
+    market: /^513/.test(data.code) ? 'HK' : 'A',
+    dataSource: 'remote',
+    updatedAt: data.updatedAt,
+  }
+
+  // 首次抓取的代码：直接建档（归入手动池，后续可编辑）
+  if (!ETF_MAP[data.code]) {
+    registerEtf({
+      code: data.code,
+      name: data.name || `ETF ${data.code}`,
+      shortName: short || data.code,
+      market: /^513/.test(data.code) ? 'HK' : 'A',
+      settlement: guessT0(data.code, data.name) ? 'T+0' : 'T+1',
+      refPrice: data.price,
+      percentile: data.pct1y,
+      annualVol: data.vol1y,
+      category: guessCategory(data.code, data.name),
+      indexName: data.name || data.code,
+      lotSize: 100,
+      custom: true,
+      pct3y: data.pct3y,
+      prevClose: data.prevClose,
+      dataSource: 'remote',
+      updatedAt: data.updatedAt,
+    })
+    return ETF_MAP[data.code]
+  }
+
+  updateEtfMeta(data.code, patch)
+  return ETF_MAP[data.code]
+}
+
+/** 序列是否真实行情 */
+export function hasRealSeries(code: string): boolean {
+  return Boolean(getSeries(code)?.bars?.length)
+}
+
+/** 序列元信息（用于 UI 展示更新时间 / 来源） */
+export function seriesOf(code: string) {
+  return getSeries(code)
+}
+
 /* ------------------------------ 相关性 ------------------------------ */
+/** 真实数据：优先用手动覆盖，其次近 250 日皮尔逊，再退内置矩阵 / 类别兜底 */
 export function corrOf(a: string, b: string): number {
   if (a === b) return 1
   const ov = corrOverrides[pairKey(a, b)]
   if (typeof ov === 'number') return ov
+  const real = pearson(getSeries(a), getSeries(b))
+  if (typeof real === 'number') return real
   const builtin = CORRELATION[a]?.[b]
   if (typeof builtin === 'number') return builtin
   const ma = ETF_MAP[a]
@@ -247,11 +308,24 @@ export function corrOf(a: string, b: string): number {
   return categoryCorr(ma.category, mb.category)
 }
 
-/** 该相关性是否来自「按类别兜底」而非精确历史值 */
-export function isCorrApprox(a: string, b: string): boolean {
+/** 该相关系数是否来自真实序列计算 */
+export function isCorrReal(a: string, b: string): boolean {
   if (a === b) return false
   if (corrOverrides[pairKey(a, b)] !== undefined) return false
-  return typeof CORRELATION[a]?.[b] !== 'number'
+  return typeof pearson(getSeries(a), getSeries(b)) === 'number'
+}
+
+/** 相关系数来源标签，便于 UI 标注口径 */
+export function corrSource(a: string, b: string): 'override' | 'real' | 'builtin' | 'category' {
+  if (corrOverrides[pairKey(a, b)] !== undefined) return 'override'
+  if (typeof pearson(getSeries(a), getSeries(b)) === 'number') return 'real'
+  if (typeof CORRELATION[a]?.[b] === 'number') return 'builtin'
+  return 'category'
+}
+
+/** 该相关性是否来自「按类别兜底」而非精确历史值 */
+export function isCorrApprox(a: string, b: string): boolean {
+  return corrSource(a, b) === 'category'
 }
 
 export function getCorrOverride(a: string, b: string): number | undefined {

@@ -346,14 +346,21 @@ export default function ChartPage() {
               <Badge color="var(--text)" bg="var(--hover)">
                 {meta.settlement}
               </Badge>
-              <Badge color="var(--muted)">日K · 近 1 年</Badge>
+              {meta.dataSource === 'remote' ? (
+                <Badge color="var(--cash)" bg="var(--cash-bg)">
+                  真实日K · 近 {bars.length > 300 ? '3 年' : '1 年'}
+                </Badge>
+              ) : (
+                <Badge color="var(--warn)" bg="var(--large-bg)">模拟日K</Badge>
+              )}
             </div>
             <div className="text-[10.5px] muted mt-0.5 flex items-center gap-3">
               <span>
                 最新 <span className="num font-semibold" style={{ color: 'var(--text)' }}>{last.toFixed(3)}</span>
               </span>
               <span className="num">估值分位 {meta.percentile.toFixed(1)}%</span>
-              <span className="num">年化波动 {pct(meta.annualVol, 0)}</span>
+              <span className="num">年化波动 {pct(meta.annualVol, 1)}</span>
+              {meta.pct3y !== undefined && <span className="num">近3年分位 {meta.pct3y.toFixed(1)}%</span>}
               <span className="num">成交点 {trades.filter((t) => t.code === meta.code).length}</span>
             </div>
           </div>

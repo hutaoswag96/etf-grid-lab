@@ -23,7 +23,9 @@ import {
   subscribeMeta,
   updateEtfMeta,
   invalidateKline,
+  applySeries,
 } from './lib/demoData'
+import { fetchEtfSeries } from './lib/marketData'
 import type { PoolSnapshot } from './types'
 
 export type PageKey = 'generator' | 'orders' | 'ledger' | 'chart'
@@ -61,6 +63,10 @@ interface Store {
   addEtf: (code: string, weightPct?: number) => void
   addCustomEtf: (input: CustomEtfInput) => string
   editEtf: (code: string, patch: Partial<EtfMeta>) => void
+  /** 输入 6 位代码 → 拉行情/K线 → 计算波动率与分位 → 加入组合 */
+  queryAddEtf: (code: string) => Promise<{ ok: boolean; message: string; meta?: EtfMeta }>
+  /** 刷新组合内全部标的行情 */
+  refreshQuotes: (codes?: string[]) => Promise<{ ok: number; fail: number }>
   setCorr: (a: string, b: string, value: number | null) => void
   removeEtf: (code: string) => void
   loadTemplate: () => void
@@ -195,6 +201,49 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [],
   )
 
+  /** 极简添加：输入 6 位代码 → 拉真实行情/K线 → 算波动率与分位 → 加入组合 */
+  const queryAddEtf = useCallback(
+    async (code: string) => {
+      try {
+        const data = await fetchEtfSeries(code)
+        const meta = applySeries(data)
+        setStrategyRaw((s) => {
+          if (s.plans.some((p) => p.code === data.code)) return s
+          return {
+            ...s,
+            updatedAt: new Date().toISOString(),
+            plans: [...s.plans, makePlan(data.code, s.riskMode, 20)],
+          }
+        })
+        return {
+          ok: true,
+          message: `${meta.shortName} ${data.price.toFixed(3)} · 波动 ${(data.vol1y * 100).toFixed(0)}% · 1年分位 ${data.pct1y.toFixed(0)}%`,
+          meta,
+        }
+      } catch (e: any) {
+        return { ok: false, message: e?.message ?? '行情获取失败' }
+      }
+    },
+    [],
+  )
+
+  /** 刷新行情（重新拉 K 线与实时价，重算波动率/分位/相关性） */
+  const refreshQuotes = useCallback(async (codes?: string[]) => {
+    const list = codes ?? strategy.plans.map((p) => p.code)
+    let ok = 0
+    let fail = 0
+    for (const code of list) {
+      try {
+        const data = await fetchEtfSeries(code)
+        applySeries(data)
+        ok++
+      } catch {
+        fail++
+      }
+    }
+    return { ok, fail }
+  }, [strategy.plans])
+
   /** 修改标的现价/分位等字段（持久化自定义标的） */
   const editEtf = useCallback((code: string, patch: Partial<EtfMeta>) => {
     updateEtfMeta(code, patch)
@@ -315,6 +364,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     addCustomEtf,
     editEtf,
     setCorr,
+    queryAddEtf,
+    refreshQuotes,
     removeEtf,
     loadTemplate,
     setUi,

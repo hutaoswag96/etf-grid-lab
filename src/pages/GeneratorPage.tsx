@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
+  RefreshCw,
   BadgeCheck,
   Check,
   Coins,
@@ -295,10 +296,19 @@ export default function GeneratorPage() {
     pal,
     editEtf,
     setCorr,
+    refreshQuotes,
   } = useStore()
   const toast = useToast()
+
+  const refreshAll = async () => {
+    setRefreshing(true)
+    const { ok, fail } = await refreshQuotes()
+    setRefreshing(false)
+    toast.show(fail ? `已更新 ${ok} 只，${fail} 只抓取失败（可用代理重试）` : `已刷新 ${ok} 只标的真实行情`)
+  }
   const [addOpen, setAddOpen] = useState(false)
   const [editCode, setEditCode] = useState<string | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
   const [priceEdit, setPriceEdit] = useState<string | null>(null)
   const [priceDraft, setPriceDraft] = useState('')
 
@@ -459,10 +469,6 @@ export default function GeneratorPage() {
         open={addOpen}
         editCode={editCode}
         onClose={() => setAddOpen(false)}
-        onAdded={(code) => {
-          setUi({ activeCode: code })
-          toast.show(`已加入 ${ETF_MAP[code]?.shortName ?? code}`)
-        }}
         onEdit={(code) => {
           setEditCode(code)
           setAddOpen(true)
@@ -597,6 +603,9 @@ export default function GeneratorPage() {
               <>
                 <button className="btn h-7" onClick={() => loadTemplate()}>
                   <Sparkles size={12} /> 低相关经典模板
+                </button>
+                <button className="btn h-7" onClick={refreshAll} title="重新抓取组合内全部标的的真实行情">
+                  <RefreshCw size={12} className={refreshing ? 'animate-spin' : ''} /> {refreshing ? '刷新中' : '刷新行情'}
                 </button>
                 <button
                   className="btn btn-primary h-7"
@@ -835,11 +844,33 @@ export default function GeneratorPage() {
           </Card>
 
           <Card>
-            <SectionHeader title="当前标的状态" sub={`${meta.code} ${meta.name}`} icon={<TrendingDown size={14} />} />
+            <SectionHeader
+              title="当前标的状态"
+              sub={`${meta.code} ${meta.name}`}
+              icon={<TrendingDown size={14} />}
+              right={
+                meta.dataSource === 'remote' ? (
+                  <Badge color="var(--cash)" bg="var(--cash-bg)">真实行情</Badge>
+                ) : (
+                  <Badge color="var(--muted)">演示数据</Badge>
+                )
+              }
+            />
             <div className="grid grid-cols-2 gap-2">
               <Metric label="参考价" value={meta.refPrice.toFixed(3)} accent="var(--text)" sub={`${meta.settlement} · ${meta.market === 'HK' ? '港股通' : 'A股'}`} />
               <Metric label="历史估值分位" value={pct(meta.percentile / 100, 1)} accent="var(--muted)" sub={meta.indexName} />
-              <Metric label="年化波动率" value={pct(meta.annualVol, 0)} accent="var(--text)" sub="近 250 交易日" />
+              <Metric
+                label="年化波动率"
+                value={pct(meta.annualVol, 1)}
+                accent="var(--text)"
+                sub={meta.dataSource === 'remote' ? '近 250 日日收益' : '演示参数'}
+              />
+              <Metric
+                label="近 3 年分位"
+                value={meta.pct3y !== undefined ? pct(meta.pct3y / 100, 1) : '—'}
+                accent="var(--muted)"
+                sub={meta.updatedAt ? `更新 ${new Date(meta.updatedAt).toLocaleDateString('zh-CN')}` : '未拉取行情'}
+              />
               <Metric label="预算 / 底仓" value={`¥${money(budget, 0)}`} accent="var(--base)" sub={`底仓 ¥${money(activeComp?.baseAmount ?? 0, 0)}`} />
             </div>
           </Card>

@@ -1,5 +1,6 @@
 import type { EtfMeta, KBar } from '../types'
 import { ETF_MAP } from './etfRegistry'
+import { getSeries } from './marketData'
 
 /* 元数据与相关性已迁至 etfRegistry，这里保留同名导出以兼容既有引用 */
 export {
@@ -23,6 +24,12 @@ export {
   setCorrOverride,
   customCorrPairs,
   subscribeMeta,
+  applySeries,
+  hasRealSeries,
+  seriesOf,
+  isCorrReal,
+  corrSource,
+  getCorrOverride as corrOverrideOf,
 } from './etfRegistry'
 
 /* --------------------------- 演示 K 线（确定性生成） --------------------------- */
@@ -124,6 +131,9 @@ export function invalidateKline(code?: string) {
 export function klineOf(code: string): KBar[] {
   const meta = ETF_MAP[code]
   if (!meta) return []
+  // 有真实行情序列时优先使用真实 K 线
+  const real = getSeries(code)
+  if (real?.bars?.length) return real.bars
   const hit = klineCache.get(code)
   // 现价或波动率变更后自动重建，保证 K 线末根与最新参考价一致
   if (hit && hit.price === meta.refPrice && hit.vol === meta.annualVol) return hit.bars

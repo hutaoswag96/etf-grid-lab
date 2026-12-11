@@ -41,6 +41,14 @@ export interface EtfMeta {
   lotSize: number
   /** 用户自定义新增（非内置演示标的） */
   custom?: boolean
+  /** 数据来源：remote=真实行情，demo=内置演示 */
+  dataSource?: 'remote' | 'demo'
+  /** 近 3 年价格百分位（0-100），真实数据才有 */
+  pct3y?: number
+  /** 行情更新时间（ISO） */
+  updatedAt?: string
+  /** 昨收 */
+  prevClose?: number
 }
 
 /** 费率配置（对应表 fee_config） */
