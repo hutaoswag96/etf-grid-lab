@@ -49,6 +49,8 @@ export function AddEtfModal({
   const [proxyOpen, setProxyOpen] = useState(false)
   const [proxyDraft, setProxyDraft] = useState(getProxy())
   const inputRef = useRef<HTMLInputElement>(null)
+  /** 查询序号：快速连续添加时只让最后一次结果落到弹窗上 */
+  const runSeq = useRef(0)
 
   const [form, setForm] = useState({
     code: '',
@@ -128,6 +130,7 @@ export function AddEtfModal({
   }, [kw, open, editCode])
 
   const runQuery = async (raw?: string) => {
+    const seq = ++runSeq.current
     const target = (raw ?? kw).replace(/\D/g, '')
     if (!/^\d{6}$/.test(target)) {
       setErr('请先选中一个候选标的，或输入 6 位 ETF 代码')
@@ -142,10 +145,11 @@ export function AddEtfModal({
     setCandSrc(null)
     setCandNote(null)
     const r = await queryAddEtf(target)
+    if (seq !== runSeq.current) return // 已有更新的查询，丢弃旧结果
     setLoading(false)
     if (r.ok && r.meta) {
-      setResult(r.meta)
-      setKw(target)
+      // 快照：后续同步其他标的时不会改动这张成功卡片
+      setResult({ ...r.meta })
       setUi({ activeCode: target })
       const m = r.meta
       setForm({
@@ -161,7 +165,7 @@ export function AddEtfModal({
       if (stale.length) {
         setSyncing(true)
         await refreshQuotes(stale)
-        setSyncing(false)
+        if (seq === runSeq.current) setSyncing(false)
       }
     } else {
       setErr(r.message)
@@ -349,7 +353,7 @@ export function AddEtfModal({
                 </span>
               </div>
               <div className="flex flex-wrap gap-1.5">
-                <Chip k="名称" v={`${result.code} ${result.shortName}`} />
+                <Chip k="名称" v={`${result.code} ${result.name}`} />
                 <Chip k="现价" v={result.refPrice.toFixed(3)} />
                 <Chip k="昨收" v={(result.prevClose ?? result.refPrice).toFixed(3)} />
                 <Chip k="年化波动" v={`${(result.annualVol * 100).toFixed(1)}%`} />

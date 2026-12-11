@@ -133,7 +133,22 @@ export function klineOf(code: string): KBar[] {
   if (!meta) return []
   // 有真实行情序列时优先使用真实 K 线
   const real = getSeries(code)
-  if (real?.bars?.length) return real.bars
+  if (real?.bars?.length) {
+    const bars = real.bars
+    const last = bars[bars.length - 1]
+    // 盘中实时价常滞后于最后一根日 K 的收盘，统一成同一份价格源
+    if (Math.abs(last.close - meta.refPrice) > 1e-9) {
+      const patched = bars.slice()
+      patched[patched.length - 1] = {
+        ...last,
+        close: meta.refPrice,
+        high: Math.max(last.high, meta.refPrice),
+        low: Math.min(last.low, meta.refPrice),
+      }
+      return patched
+    }
+    return bars
+  }
   const hit = klineCache.get(code)
   // 现价或波动率变更后自动重建，保证 K 线末根与最新参考价一致
   if (hit && hit.price === meta.refPrice && hit.vol === meta.annualVol) return hit.bars

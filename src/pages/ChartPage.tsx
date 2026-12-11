@@ -102,8 +102,19 @@ export default function ChartPage() {
     const yMax = Math.max(...highs, ...allGridPrices, meta?.refPrice ?? 0)
 
     const myTrades = trades.filter((t) => t.code === (meta?.code || ''))
-    const buys = myTrades.filter((t) => t.side === 'buy').map((t) => [idxOf(t.time), t.price])
-    const sells = myTrades.filter((t) => t.side === 'sell').map((t) => [idxOf(t.time), t.price])
+    /** 相邻两根以内的买卖点纵向错开，避免三角与 B/S 字母叠在一起 */
+    const mkPts = (list: { x: number; p: number }[]) => {
+      const sorted = [...list].sort((a, b) => a.x - b.x)
+      let prevX = -99
+      let flip = 0
+      return sorted.map((pt) => {
+        flip = pt.x - prevX <= 2 ? 1 - flip : 0
+        prevX = pt.x
+        return { value: [pt.x, pt.p], symbolOffset: [0, flip ? 9 : 0] }
+      })
+    }
+    const buys = mkPts(myTrades.filter((t) => t.side === 'buy').map((t) => ({ x: idxOf(t.time), p: t.price })))
+    const sells = mkPts(myTrades.filter((t) => t.side === 'sell').map((t) => ({ x: idxOf(t.time), p: t.price })))
 
     // 每条网格线必须带自己的 lineStyle，否则 markLine 会统一取 series 颜色（红/绿）
     const mkLine = (data: number[], color: string, tag: string) =>
@@ -125,6 +136,9 @@ export default function ChartPage() {
           padding: [1, 3] as [number, number],
         },
       }))
+
+    // 默认只显示最近 ~90 根，B/S 成交点才不至于挤成一条线
+    const zoomStart = bars.length > 90 ? Number((100 - (90 / bars.length) * 100).toFixed(2)) : 0
 
     return {
       animation: false,
@@ -167,7 +181,7 @@ export default function ChartPage() {
         axisLabel: { color: pal.axisLabel, fontSize: 10, formatter: (v: number) => v.toFixed(3) },
       },
       dataZoom: [
-        { type: 'inside', start: 40, end: 100 },
+        { type: 'inside', start: zoomStart, end: 100 },
         {
           type: 'slider',
           height: 14,
@@ -176,7 +190,7 @@ export default function ChartPage() {
           fillerColor: 'rgba(37,99,235,0.12)',
           handleStyle: { color: pal.border },
           textStyle: { color: pal.muted, fontSize: 9 },
-          start: 40,
+          start: zoomStart,
           end: 100,
         },
       ],
@@ -222,7 +236,7 @@ export default function ChartPage() {
         {
           name: '卖出',
           type: 'scatter',
-          data: sells,
+          data: sells.map((d) => ({ ...d, symbolOffset: [0, -(d.symbolOffset?.[1] ?? 0)] })),
           symbol: 'triangle',
           symbolRotate: 180,
           symbolSize: 9,

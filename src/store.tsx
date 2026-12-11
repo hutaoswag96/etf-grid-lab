@@ -24,6 +24,7 @@ import {
   updateEtfMeta,
   invalidateKline,
   applySeries,
+  klineOf,
 } from './lib/demoData'
 import { fetchEtfSeries } from './lib/marketData'
 import type { PoolSnapshot } from './types'
@@ -290,9 +291,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   /** 演示流水：按当前网格档位与预算生成，保证占用不超池、配对可复现 */
+  /**
+   * 演示流水：按当前标的真实 K 线「最近 15 个交易日」的实际价格生成，
+   * 保证 K 线复盘图上的 B/S 气泡落在对应 K 线附近（而非理论网格价）。
+   */
   const seedDemoTrades = useCallback(() => {
-    const now = Date.now()
-    const day = 86400000
     const out: Trade[] = []
     let seq = 0
     const push = (
@@ -301,9 +304,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       side: Trade['side'],
       price: number,
       shares: number,
-      offsetDays: number,
+      date: string,
     ) => {
-      if (shares <= 0) return
+      if (!(price > 0) || shares <= 0) return
       const amount = round2(price * shares)
       out.push({
         id: `demo-${seq++}`,
@@ -311,29 +314,40 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         code,
         net,
         side,
-        price,
+        price: round2(price),
         shares,
         fee: calcFee(amount, strategy.fee),
-        time: new Date(now - offsetDays * day).toISOString(),
-        note: '演示数据',
+        time: new Date(`${date}T14:55:00`).toISOString(),
+        note: '演示数据（取自近 15 个交易日真实行情）',
       })
     }
+    const lot = (price: number, amount: number) =>
+      Math.max(100, Math.floor(amount / Math.max(price, 0.001) / 100) * 100)
 
-    portfolio.etfs.forEach((e, i) => {
-      const scale = 0.55 // 演示只建 55% 的底仓，留出加仓空间
-      const baseShares = Math.floor((e.baseAmount * scale) / e.meta.refPrice / 100) * 100
-      push(e.code, 'base', 'buy', e.meta.refPrice, baseShares, 32 - i)
+    portfolio.etfs.forEach((e) => {
+      const bars = klineOf(e.code).slice(-15)
+      if (bars.length < 6) return
+      const at = (k: number) => bars[Math.min(bars.length - 1, Math.max(0, k))]
 
-      const s1 = e.smallGrids.find((g) => g.shares > 0)
-      const s2 = e.smallGrids.filter((g) => g.shares > 0)[1]
-      const l1 = e.largeGrids.find((g) => g.shares > 0)
+      // 底仓：区间首日收盘买入 60% 底仓额度（不占备用金池）
+      const b0 = at(0)
+      push(e.code, 'base', 'buy', b0.close, lot(b0.close, e.baseAmount * 0.6), b0.date)
 
-      if (s1) {
-        push(e.code, 'small', 'buy', s1.buyPrice, s1.shares, 22 - i) // 已配对
-        push(e.code, 'small', 'sell', s1.sellPrice, s1.shares, 15 - i)
-      }
-      if (s2) push(e.code, 'small', 'buy', s2.buyPrice, s2.shares, 9 - i) // 未平
-      if (l1) push(e.code, 'large', 'buy', l1.buyPrice, l1.shares, 5 - i) // 未平
+      // 小网：第 3 根买、第 6 根卖，卖价限定在该根的 [close, high] 区间内
+      const b1 = at(2)
+      const s1 = at(5)
+      const sz1 = lot(b1.close, e.smallBudget * 0.24)
+      const sellPrice = Math.min(s1.high, Math.max(s1.close, b1.close * 1.006))
+      push(e.code, 'small', 'buy', b1.close, sz1, b1.date)
+      if (sellPrice > 0) push(e.code, 'small', 'sell', sellPrice, sz1, s1.date)
+
+      // 小网第二笔：第 10 根买入，尚未卖出
+      const b2 = at(9)
+      push(e.code, 'small', 'buy', b2.close, lot(b2.close, e.smallBudget * 0.16), b2.date)
+
+      // 大网：第 12 根买入，尚未卖出
+      const b3 = at(11)
+      push(e.code, 'large', 'buy', b3.close, lot(b3.close, e.largeBudget * 0.28), b3.date)
     })
 
     setTrades(out)

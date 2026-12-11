@@ -275,7 +275,8 @@ export function applySeries(data: SeriesData): EtfMeta {
       category: guessCategory(data.code, data.name),
       indexName: data.name || data.code,
       lotSize: 100,
-      custom: true,
+      // 自动抓取的标的不是「手动录入」，不进离线表单列表
+      custom: false,
       pct3y: data.pct3y,
       prevClose: data.prevClose,
       dataSource: 'remote',
@@ -323,6 +324,8 @@ export function isCorrReal(a: string, b: string): boolean {
 
 /** 相关系数来源标签，便于 UI 标注口径 */
 export function corrSource(a: string, b: string): 'override' | 'real' | 'builtin' | 'category' {
+  // 对角线恒等于 1，不算「类别兜底」
+  if (a === b) return 'real'
   if (corrOverrides[pairKey(a, b)] !== undefined) return 'override'
   if (typeof pearson(getSeries(a), getSeries(b)) === 'number') return 'real'
   if (typeof CORRELATION[a]?.[b] === 'number') return 'builtin'

@@ -95,7 +95,7 @@ export function Segmented<T extends string>({
 }) {
   return (
     <div
-      className="inline-flex flex-nowrap items-center p-[2px] rounded-[7px] gap-[2px] max-w-full"
+      className="inline-flex flex-nowrap items-center p-[2px] rounded-[7px] gap-[2px] shrink-0"
       style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
     >
       {options.map((o) => {
@@ -105,7 +105,7 @@ export function Segmented<T extends string>({
             key={o.value}
             onClick={() => onChange(o.value)}
             className={`flex items-center gap-1 rounded-[5px] transition-all whitespace-nowrap shrink-0 ${
-              size === 'sm' ? 'h-[24px] px-2.5 text-[11.5px]' : 'h-[28px] px-3.5 text-[12px]'
+              size === 'sm' ? 'h-[24px] px-3 text-[11.5px]' : 'h-[28px] px-4 text-[12px]'
             }`}
             style={{
               background: active ? 'var(--card)' : 'transparent',

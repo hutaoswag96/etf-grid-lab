@@ -477,7 +477,7 @@ export default function GeneratorPage() {
 
       {/* ===== 全局设置栏 ===== */}
       <Card>
-        <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3 items-end">
+        <div className="grid grid-cols-2 lg:grid-cols-[1fr_1.4fr_1fr_1fr] xl:grid-cols-[1fr_1.3fr_1fr_1fr_1fr] gap-3 items-end">
           <div>
             <label className="label">总投入资金</label>
             <div className="flex items-center gap-1.5">
@@ -597,7 +597,7 @@ export default function GeneratorPage() {
         <Card>
           <SectionHeader
             title="组合标的"
-            sub="点击切换当前编辑标的 · 权重自动归一化为预算占比"
+            sub="点击切换标的 · 灰字为权重，蓝标为归一化后的实际预算占比"
             icon={<Grid2x2 size={14} />}
             right={
               <>
@@ -707,7 +707,17 @@ export default function GeneratorPage() {
                       onChange={(e) => updatePlan(p.code, { weightPct: Number(e.target.value) })}
                       style={{ width: 90 }}
                     />
-                    <span className="text-[11px] num w-[34px] text-right">{p.weightPct}%</span>
+                    <span className="text-[10.5px] num w-[32px] text-right muted">{p.weightPct}%</span>
+                    <span
+                      className="chip text-[10px] num shrink-0"
+                      style={{ background: 'var(--base-bg)', color: 'var(--base)', gap: 2 }}
+                      title={`权重 ${p.weightPct} 归一化后实际占总投入的 ${(
+                        ((comp?.budget ?? 0) / (strategy.totalCapital || 1)) *
+                        100
+                      ).toFixed(1)}%`}
+                    >
+                      {(((comp?.budget ?? 0) / (strategy.totalCapital || 1)) * 100).toFixed(1)}%
+                    </span>
                   </div>
                   <div className="w-[72px] sm:w-[92px] shrink-0 text-right">
                     <div className="text-[11px] num">¥{money(comp?.budget ?? 0, 0)}</div>
