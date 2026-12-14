@@ -203,6 +203,8 @@ function hydrate() {
     if (s.pctAll !== undefined) m.pctAll = s.pctAll
     if (s.sampleDays !== undefined) m.sampleDays = s.sampleDays
     if (s.listedShort !== undefined) m.listedShort = s.listedShort
+    if (s.atrPct !== undefined) m.atrPct = s.atrPct
+    if (s.histMaxDD !== undefined) m.histMaxDD = s.histMaxDD
     m.pctBasis = 'price'
   })
 }
@@ -279,6 +281,8 @@ export function applySeries(data: SeriesData): EtfMeta {
     listedShort: data.listedShort,
     pctBasis: 'price',
     annualVol: data.vol1y,
+    atrPct: data.atrPct,
+    histMaxDD: data.histMaxDD,
     settlement: guessT0(data.code, data.name) ? 'T+0' : 'T+1',
     market: /^513/.test(data.code) ? 'HK' : 'A',
     dataSource: 'remote',
@@ -309,6 +313,8 @@ export function applySeries(data: SeriesData): EtfMeta {
       listedShort: data.listedShort,
       pctBasis: 'price',
       prevClose: data.prevClose,
+      atrPct: data.atrPct,
+      histMaxDD: data.histMaxDD,
       dataSource: 'remote',
       updatedAt: data.updatedAt,
     })

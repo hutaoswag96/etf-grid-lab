@@ -12,7 +12,8 @@ import type {
 import { computeKpi, computePortfolio, makePlan, type PortfolioResult } from './lib/engine'
 import { computePool, matchTrades, type MatchResult } from './lib/trade'
 import { storage } from './lib/storage'
-import { defaultGridParams, computeBasePct, calcFee, round2 } from './lib/fee'
+import { computeBasePct, calcFee, round2 } from './lib/fee'
+import { computeSmartGrid, featuresOf } from './lib/smartGrid'
 import { palette, type Palette } from './lib/theme'
 import {
   CLASSIC_TEMPLATE,
@@ -142,19 +143,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const applyRiskMode = useCallback((mode: RiskMode) => {
     setStrategyRaw((s) => {
-      const g = defaultGridParams(mode)
       return {
         ...s,
         riskMode: mode,
         updatedAt: new Date().toISOString(),
         plans: s.plans.map((p) => {
           const meta = ETF_MAP[p.code]
+          if (!meta) return { ...p, riskMode: mode }
+          // 智能推荐参数随模式立即重算；用户手动微调过的那一组保持不动
+          const smart = computeSmartGrid(featuresOf(meta), meta.percentile, mode)
           return {
             ...p,
             riskMode: mode,
-            basePct: meta ? computeBasePct(meta.percentile, mode) : p.basePct,
-            small: { ...g.small },
-            large: { ...g.large },
+            basePct: computeBasePct(meta.percentile, mode),
+            small: p.smallAuto === false ? p.small : { ...smart.small },
+            large: p.largeAuto === false ? p.large : { ...smart.large },
           }
         }),
       }

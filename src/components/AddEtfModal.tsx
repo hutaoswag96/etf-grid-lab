@@ -358,6 +358,8 @@ export function AddEtfModal({
                 <Chip k="现价" v={result.refPrice.toFixed(3)} />
                 <Chip k="昨收" v={(result.prevClose ?? result.refPrice).toFixed(3)} />
                 <Chip k="年化波动" v={`${(result.annualVol * 100).toFixed(1)}%`} />
+                <Chip k="60日均振幅" v={result.atrPct ? `${(result.atrPct * 100).toFixed(1)}%` : '—'} />
+                <Chip k="历史最大回撤" v={result.histMaxDD ? `-${(result.histMaxDD * 100).toFixed(1)}%` : '—'} />
                 <Chip
                   k={result.listedShort ? '价格分位（全部历史）' : '价格分位（近3年）'}
                   v={`${result.percentile.toFixed(1)}%`}
@@ -369,6 +371,11 @@ export function AddEtfModal({
                 {result.listedShort
                   ? `上市不满 3 年，按全部历史计算（样本 ${result.sampleDays ?? 0} 个交易日${result.firstDate ? `，${result.firstDate} 起` : ''}）`
                   : `分位由近 3 年前复权收盘价（${result.sampleDays ?? 0} 个交易日）自动算出，已直接用于底仓比例`}
+                {result.atrPct && result.histMaxDD
+                  ? `；大小网步长按 60 日均振幅 ${(result.atrPct * 100).toFixed(1)}% 与历史最大回撤 -${(
+                      result.histMaxDD * 100
+                    ).toFixed(1)}% 智能定制。`
+                  : ''}
               </div>
             </div>
           )}

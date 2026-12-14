@@ -3,6 +3,9 @@
  * 与 SPEC 一一对应，可直接映射到 SQLite / PostgreSQL 表结构
  * ==========================================================================*/
 
+import type { RiskFeatures } from './lib/risk'
+import type { SmartGrid } from './lib/smartGrid'
+
 export type Market = 'A' | 'HK'
 export type RiskMode = 'conservative' | 'aggressive'
 export type CapitalMode = 'shared' | 'standalone'
@@ -61,6 +64,10 @@ export interface EtfMeta {
   listedShort?: boolean
   /** 分位口径：price=长周期前复权价格分位 */
   pctBasis?: 'price' | 'pe'
+  /** 近 60 日平均真实振幅占比（0.023 = 2.3%），来自真实 K 线 */
+  atrPct?: number
+  /** 全样本真实最大回撤（正数，0.42 = -42%） */
+  histMaxDD?: number
 }
 
 /** 费率配置（对应表 fee_config） */
@@ -111,8 +118,13 @@ export interface EtfPlan {
   /** 底仓是否跟随分位自动推导（默认 true；手动拖过滑块后置 false） */
   basePctAuto?: boolean
   riskMode: RiskMode
+  /** 生效的小网/大网参数（smallAuto/largeAuto 为 false 时以此为最终值） */
   small: GridSpec
   large: GridSpec
+  /** 小网参数是否跟随智能推荐（默认 true；拖动小网滑块后置 false） */
+  smallAuto?: boolean
+  /** 大网参数是否跟随智能推荐（默认 true；拖动大网滑块后置 false） */
+  largeAuto?: boolean
   /** 小网占「非底仓现金」比例 0-1（0.35~0.40） */
   smallShare: number
   /** 单标的可占用共用池上限比例 0-1（默认 0.5） */
@@ -221,6 +233,13 @@ export interface EtfComputation {
   largeAvgNet: number
   /** 满铺总预估净利 */
   totalExpectedProfit: number
+  /** 该标的的风险特征（60日均振幅 / 年化波动 / 历史最大回撤） */
+  feat: RiskFeatures
+  /** 智能定制依据（两套参数都按同一标的特征推导） */
+  smart: SmartGrid
+  /** 生效参数是否仍跟随智能推荐 */
+  smallAuto: boolean
+  largeAuto: boolean
 }
 
 /* ------------------------------ 后端接口预留 ----------------------------- */

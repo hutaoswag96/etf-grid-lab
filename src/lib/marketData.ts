@@ -1,5 +1,6 @@
 import type { KBar } from '../types'
 import { searchCatalog } from './etfCatalog'
+import { computeRiskFeatures } from './risk'
 
 /* ============================================================================
  * 行情数据服务
@@ -92,6 +93,10 @@ export interface SeriesData {
   /** 最新日收益率序列（与 bars 对齐，首日缺失） */
   returns: { date: string; ret: number }[]
   vol1y: number
+  /** 近 60 日平均真实振幅占比（0.023 = 2.3%） */
+  atrPct: number
+  /** 全样本真实最大回撤（正数，0.42 = -42%） */
+  histMaxDD: number
   /** 近 250 日价格分位（%） */
   pct1y: number
   /** 近 750 日价格分位（%）；样本不足 750 支时等同于全部历史 */
@@ -350,6 +355,9 @@ export function computeStats(bars: KBar[], price: number, prevClose: number) {
   const cur =
     Number.isFinite(price) && price > 0 ? price : cleanCloses[cleanCloses.length - 1] || prevClose
 
+  // 风险特征：60 日均振幅 + 全样本最大回撤（与策略层的智能网格共用同一套口径）
+  const risk = computeRiskFeatures(sorted)
+
   /** 历史收盘价中 ≤ 当前价的天数占比（0=历史最低附近，100=历史最高附近） */
   const rank = (window: number) => {
     const arr = window > 0 ? cleanCloses.slice(-window) : cleanCloses
@@ -361,6 +369,8 @@ export function computeStats(bars: KBar[], price: number, prevClose: number) {
   return {
     returns,
     vol1y: Number(vol1y.toFixed(4)),
+    atrPct: risk.atrPct,
+    histMaxDD: risk.histMaxDD,
     pct1y: rank(250),
     pct3y: rank(750),
     pctAll: rank(0),
@@ -483,6 +493,8 @@ export async function fetchEtfSeries(input: string): Promise<SeriesData> {
     bars,
     returns: stats.returns,
     vol1y: stats.vol1y,
+    atrPct: stats.atrPct,
+    histMaxDD: stats.histMaxDD,
     pct1y: stats.pct1y,
     pct3y: stats.pct3y,
     pctAll: stats.pctAll,

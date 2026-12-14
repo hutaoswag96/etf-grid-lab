@@ -22,11 +22,12 @@ import {
   Zap,
 } from 'lucide-react'
 import { useStore } from '../store'
-import type { EtfComputation, EtfPlan, RiskMode } from '../types'
+import type { EtfComputation, EtfPlan, GridSpec, RiskMode } from '../types'
 import { Badge, Card, Modal, NumberField, SectionHeader, Segmented, SliderRow, Toggle, useToast } from '../components/ui'
 import { Chart } from '../components/Chart'
 import { ETF_MAP } from '../lib/demoData'
-import { computeBasePct, defaultGridParams, money, pct, commissionLabel, round2, round4, clamp } from '../lib/fee'
+import { computeBasePct, money, pct, commissionLabel, round2, round4, clamp } from '../lib/fee'
+import { basisOf, computeSmartGrid, featuresOf } from '../lib/smartGrid'
 import { buildDrawdownCurve, computeEtfPlan, correlationWarnings, CORR_ALERT } from '../lib/engine'
 import { CLASSIC_TEMPLATE, corrOf, customCorrPairs, getCorrOverride, isCorrApprox } from '../lib/demoData'
 import type { Palette } from '../lib/theme'
@@ -142,6 +143,8 @@ function ModeCard({
   }
   const firstSmall = comp.smallGrids.find((l) => l.shares > 0)
   const firstLarge = comp.largeGrids.find((l) => l.shares > 0)
+  const smallDepth = 1 - Math.pow(1 - comp.smallStep, comp.smallCount)
+  const largeDepth = comp.largeStep * comp.largeCount
 
   return (
     <div
@@ -169,6 +172,27 @@ function ModeCard({
             <Check size={10} /> 当前
           </Badge>
         )}
+      </div>
+
+      {/* 定制依据：让算法可追溯，不是拍脑袋的固定步长 */}
+      <div
+        className="px-2 py-1.5 rounded-[6px] mb-2.5 flex items-start gap-1.5"
+        style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+        title={`${basisOf(comp.smart)}（目标抗跌深度 -${(comp.smart.targetDepth * 100).toFixed(1)}%，实际铺到 -${(comp.maxDrawdownDepth * 100).toFixed(1)}%）`}
+      >
+        <Sparkles size={10} className="mt-[2px] shrink-0" style={{ color: accent }} />
+        <div className="text-[10px] leading-[1.5] num min-w-0" style={{ color: 'var(--muted)' }}>
+          <span>依据：60日均振幅 </span>
+          <b style={{ color: 'var(--text)' }}>{pct(comp.smart.atrPct, 1)}</b>
+          <span> · 历史最大回撤 </span>
+          <b style={{ color: 'var(--danger)' }}>-{pct(comp.smart.histMaxDD, 1)}</b>
+          <span> · 当前分位 </span>
+          <b style={{ color: 'var(--text)' }}>{comp.smart.percentile.toFixed(1)}%</b>
+          <span> → 定制小网 </span>
+          <b style={{ color: 'var(--small)' }}>{pct(comp.smart.small.step, 1)}</b>
+          <span> / 大网 </span>
+          <b style={{ color: 'var(--large)' }}>{pct(comp.smart.large.step, 1)}</b>
+        </div>
       </div>
 
       <div className="grid grid-cols-2 gap-x-3 gap-y-2 mb-3">
@@ -202,14 +226,14 @@ function ModeCard({
           label="小网"
           kind="等比"
           detail={`步长 ${pct(comp.smallStep, 2)} × ${comp.smallCount} 格`}
-          extra={`预算 ¥${money(comp.smallBudget, 0)} · 首格 ${firstSmall?.shares ?? 0} 份 · 单格净利 ¥${money(comp.smallAvgNet, 2)}`}
+          extra={`覆盖 -${pct(smallDepth, 1)} 跌幅 · 预算 ¥${money(comp.smallBudget, 0)} · 首格 ${firstSmall?.shares ?? 0} 份 · 单格净利 ¥${money(comp.smallAvgNet, 2)}`}
         />
         <GridLine
           color="var(--large)"
           label="大网"
           kind="等差"
           detail={`步长 ${pct(comp.largeStep, 2)} × ${comp.largeCount} 格`}
-          extra={`预算 ¥${money(comp.largeBudget, 0)} · 首格 ${firstLarge?.shares ?? 0} 份 · 单格净利 ¥${money(comp.largeAvgNet, 2)}`}
+          extra={`覆盖 -${pct(largeDepth, 1)} 跌幅 · 预算 ¥${money(comp.largeBudget, 0)} · 首格 ${firstLarge?.shares ?? 0} 份 · 单格净利 ¥${money(comp.largeAvgNet, 2)}`}
         />
       </div>
 
@@ -371,39 +395,45 @@ export default function GeneratorPage() {
     [strategy.plans, portfolio],
   )
 
-  /* 保守 / 激进 两套测算（基于同一预算） */
+  /* 保守 / 激进 两套测算（同一预算，参数按该标的特征各自智能定制）
+     注意：meta 是就地变更的对象，引用不变；这里不用 useMemo，避免刷新行情后
+     展示的还是旧特征（ATR / 回撤）算出来的参数。 */
   const budget = activeComp?.budget ?? 0
-  const conservativeComp = useMemo(() => {
-    if (!activePlan || !meta) return null
-    const g = defaultGridParams('conservative')
-    return computeEtfPlan(
-      {
-        ...activePlan,
-        basePct: computeBasePct(meta.percentile, 'conservative'),
-        small: { ...g.small },
-        large: { ...g.large },
-      },
-      meta,
-      budget,
-      strategy.fee,
-    )
-  }, [activePlan, meta, budget, strategy.fee])
+  const conservativeComp = activePlan && meta
+    ? computeEtfPlan(
+        {
+          ...activePlan,
+          basePct: computeBasePct(meta.percentile, 'conservative'),
+          basePctAuto: true,
+          // 对比卡恒按智能推荐渲染，便于看清两套专属参数
+          smallAuto: true,
+          largeAuto: true,
+        },
+        meta,
+        budget,
+        strategy.fee,
+        'conservative',
+      )
+    : null
 
-  const aggressiveComp = useMemo(() => {
-    if (!activePlan || !meta) return null
-    const g = defaultGridParams('aggressive')
-    return computeEtfPlan(
-      {
-        ...activePlan,
-        basePct: computeBasePct(meta.percentile, 'aggressive'),
-        small: { ...g.small },
-        large: { ...g.large },
-      },
-      meta,
-      budget,
-      strategy.fee,
-    )
-  }, [activePlan, meta, budget, strategy.fee])
+  const aggressiveComp = activePlan && meta
+    ? computeEtfPlan(
+        {
+          ...activePlan,
+          basePct: computeBasePct(meta.percentile, 'aggressive'),
+          basePctAuto: true,
+          smallAuto: true,
+          largeAuto: true,
+        },
+        meta,
+        budget,
+        strategy.fee,
+        'aggressive',
+      )
+    : null
+
+  /** 当前模式的智能推荐值（用于微调面板的恢复按钮 / 依据行） */
+  const smartNow = meta ? computeSmartGrid(featuresOf(meta), meta.percentile, strategy.riskMode) : null
 
   /* 压力测试曲线（跟随当前微调） */
   const curve = useMemo(() => (activeComp ? buildDrawdownCurve(activeComp, 20, 0.5) : []), [activeComp])
@@ -499,16 +529,31 @@ export default function GeneratorPage() {
   }
 
   const applyMode = (mode: RiskMode) => {
+    const smart = computeSmartGrid(featuresOf(meta), meta.percentile, mode)
     updatePlan(meta.code, {
       basePct: computeBasePct(meta.percentile, mode),
       basePctAuto: true,
-      ...defaultGridParams(mode),
       riskMode: mode,
+      // 切换模式 = 回到智能推荐：按该标的特征重算两套专属参数
+      small: { ...smart.small },
+      large: { ...smart.large },
+      smallAuto: true,
+      largeAuto: true,
     })
-    toast.show(`已应用${mode === 'aggressive' ? '激进' : '保守'}模式参数`)
+    toast.show(
+      `已应用${mode === 'aggressive' ? '激进' : '保守'}参数：小网 ${pct(smart.small.step, 1)} × ${smart.small.count} 格 · 大网 ${pct(smart.large.step, 1)} × ${smart.large.count} 格`,
+    )
   }
 
   const addable = Object.keys(ETF_MAP).filter((c) => !strategy.plans.some((p) => p.code === c))
+
+  /** 微调面板上显示的生效值：自动模式下即该标的的智能推荐值 */
+  const effSmall: GridSpec = activeComp
+    ? { step: activeComp.smallStep, count: activeComp.smallCount }
+    : activePlan.small
+  const effLarge: GridSpec = activeComp
+    ? { step: activeComp.largeStep, count: activeComp.largeCount }
+    : activePlan.large
 
   return (
     <div className="space-y-4">
@@ -1047,6 +1092,20 @@ export default function GeneratorPage() {
                 sub={meta.dataSource === 'remote' ? '近 250 日日收益' : '演示参数'}
               />
               <Metric
+                label="60 日均振幅（ATR）"
+                value={pct(activeComp?.feat.atrPct ?? 0, 1)}
+                accent="var(--small)"
+                sub="TR / 前收 均值 · 决定小网步长"
+                hint="真实波幅 TR = max(最高, 前收) − min(最低, 前收)；无高低价时用 |日涨跌幅| × 1.4 估算。近 60 个交易日均值。"
+              />
+              <Metric
+                label="历史最大回撤"
+                value={`-${pct(activeComp?.feat.histMaxDD ?? 0, 1)}`}
+                accent="var(--danger)"
+                sub={`全样本 ${activeComp?.feat.sampleDays ?? 0} 个交易日 · 决定抗跌深度`}
+                hint="从拉取到的全量前复权 K 线用峰谷法算出的真实最大回撤，已剔除复权断层造成的异常跳空。"
+              />
+              <Metric
                 label="近 1 年分位"
                 value={meta.pct1y !== undefined ? pct(meta.pct1y / 100, 1) : '—'}
                 accent="var(--muted)"
@@ -1062,7 +1121,7 @@ export default function GeneratorPage() {
       <Card>
         <SectionHeader
           title="保守 / 激进 双模式对比"
-          sub={`基于 ${meta.code} 当前 ${meta.percentile.toFixed(1)}% 历史分位，底仓比例由分位公式动态推导`}
+          sub={`每只标的用真实 K 线算出的振幅 / 波动 / 回撤单独定制大小网；${meta.code} 当前 ${meta.percentile.toFixed(1)}% 分位`}
           icon={<Layers size={14} />}
           right={
             <Segmented
@@ -1095,8 +1154,18 @@ export default function GeneratorPage() {
           />
         </div>
 
-        <div className="mt-2.5 pt-2.5 text-[10.5px] muted" style={{ borderTop: '1px solid var(--border)' }}>
-          公式：激进 basePct = clamp(70 − 0.6 × 分位, 15, 70) ／ 保守 basePct = clamp(55 − 0.5 × 分位, 10, 55)；分位越低底仓越重（防踏空），分位越高底仓越轻、现金越多（防高位接盘）。
+        <div className="mt-2.5 pt-2.5 text-[10.5px] muted leading-relaxed" style={{ borderTop: '1px solid var(--border)' }}>
+          <div>
+            小网（等比）：激进 step = clamp(round0.5%(ATR × 0.85), 1.0%, 3.5%) ／ 保守 step = clamp(round0.5%(ATR × 1.25), 1.5%, 4.5%)，
+            格数 = clamp(round(20% / step), 8, 14)。
+          </div>
+          <div className="mt-0.5">
+            大网（等差）：激进深度 = clamp(回撤 × (0.65 + 0.25 × 分位), 15%, 35%) ／ 保守深度 = clamp(回撤 × (0.85 + 0.35 × 分位), 22%, 50%)，
+            格数 5（年化波动 ≥28% 或回撤 ≥32% 自动扩到 6），step = round0.5%(深度 / 格数)。
+          </div>
+          <div className="mt-0.5">
+            底仓：激进 basePct = clamp(70 − 0.6 × 分位, 15, 70) ／ 保守 clamp(55 − 0.5 × 分位, 10, 55)。
+          </div>
         </div>
       </Card>
 
@@ -1139,25 +1208,75 @@ export default function GeneratorPage() {
                 </button>
               )}
             </div>
+            <div
+              className="rounded-[7px] px-2 py-1.5 flex items-start gap-1.5"
+              style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+            >
+              <Sparkles size={10} className="mt-[3px] shrink-0" style={{ color: smartNow?.mode === 'aggressive' ? 'var(--large)' : 'var(--base)' }} />
+              <div className="min-w-0 flex-1">
+                <div className="text-[10px] leading-[1.5] num" style={{ color: 'var(--muted)' }}>
+                  依据：60日均振幅 <b style={{ color: 'var(--text)' }}>{smartNow ? pct(smartNow.atrPct, 1) : '—'}</b>
+                  {' · '}历史最大回撤 <b style={{ color: 'var(--danger)' }}>-{smartNow ? pct(smartNow.histMaxDD, 1) : '—'}</b>
+                  {' · '}当前分位 <b style={{ color: 'var(--text)' }}>{meta.percentile.toFixed(1)}%</b>
+                  {' → '}定制小网 <b style={{ color: 'var(--small)' }}>{smartNow ? pct(smartNow.small.step, 1) : '—'}</b>
+                  {' / '}大网 <b style={{ color: 'var(--large)' }}>{smartNow ? pct(smartNow.large.step, 1) : '—'}</b>
+                </div>
+                <div className="text-[10px] mt-0.5 flex items-center gap-1.5 flex-wrap" style={{ color: 'var(--muted)' }}>
+                  <span>
+                    {activePlan.smallAuto === false || activePlan.largeAuto === false ? (
+                      <span style={{ color: 'var(--warn)' }}>手动微调中（不再随行情自动重算）</span>
+                    ) : (
+                      '智能定制中：刷新行情 / 换模式后自动重算'
+                    )}
+                  </span>
+                  {smartNow && (
+                    <span className="num">
+                      · 目标抗跌 -{pct(smartNow.targetDepth, 1)}（大网 {smartNow.large.count} 格
+                      {smartNow.extended ? '，高波动已扩容' : ''}）
+                    </span>
+                  )}
+                  {(activePlan.smallAuto === false || activePlan.largeAuto === false) && (
+                    <button
+                      className="btn btn-ghost h-5 px-1.5 text-[10px]"
+                      style={{ color: 'var(--base)' }}
+                      onClick={() =>
+                        updatePlan(meta.code, {
+                          small: { ...smartNow!.small },
+                          large: { ...smartNow!.large },
+                          smallAuto: true,
+                          largeAuto: true,
+                        })
+                      }
+                      title="清掉手动微调，回到按当前 K 线算出的智能推荐参数"
+                    >
+                      <Sparkles size={9} /> 恢复智能推荐
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
             <div>
               <SliderRow
                 label="小网步长（等比）"
-                value={activePlan.small.step}
+                value={effSmall.step}
                 min={0.005}
                 max={0.05}
                 step={0.001}
-                onChange={(v) => updatePlan(meta.code, { small: { ...activePlan.small, step: v } })}
+                onChange={(v) =>
+                  updatePlan(meta.code, { small: { ...effSmall, step: v }, smallAuto: false })
+                }
                 format={(v) => pct(v, 1)}
+                hint="默认按 60 日均振幅智能定制；拖动即切换为手动"
                 accent="var(--small)"
               />
               <div className="mt-2.5">
                 <SliderRow
                   label="小网格数"
-                  value={activePlan.small.count}
+                  value={effSmall.count}
                   min={3}
                   max={20}
                   step={1}
-                  onChange={(v) => updatePlan(meta.code, { small: { ...activePlan.small, count: v } })}
+                  onChange={(v) => updatePlan(meta.code, { small: { ...effSmall, count: v }, smallAuto: false })}
                   format={(v) => `${v} 格`}
                   accent="var(--small)"
                 />
@@ -1166,22 +1285,23 @@ export default function GeneratorPage() {
             <div>
               <SliderRow
                 label="大网步长（等差）"
-                value={activePlan.large.step}
+                value={effLarge.step}
                 min={0.01}
                 max={0.15}
                 step={0.005}
-                onChange={(v) => updatePlan(meta.code, { large: { ...activePlan.large, step: v } })}
+                onChange={(v) => updatePlan(meta.code, { large: { ...effLarge, step: v }, largeAuto: false })}
                 format={(v) => pct(v, 1)}
+                hint="默认按历史最大回撤 + 当前分位智能定制；拖动即切换为手动"
                 accent="var(--large)"
               />
               <div className="mt-2.5">
                 <SliderRow
                   label="大网格数"
-                  value={activePlan.large.count}
+                  value={effLarge.count}
                   min={1}
                   max={10}
                   step={1}
-                  onChange={(v) => updatePlan(meta.code, { large: { ...activePlan.large, count: v } })}
+                  onChange={(v) => updatePlan(meta.code, { large: { ...effLarge, count: v }, largeAuto: false })}
                   format={(v) => `${v} 格`}
                   accent="var(--large)"
                 />

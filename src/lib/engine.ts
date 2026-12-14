@@ -8,24 +8,32 @@ import type {
 } from '../types'
 import { ETF_MAP, corrOf } from './demoData'
 import { clamp, computeBasePct, defaultGridParams, round2, round4 } from './fee'
+import { effectiveGrid, computeSmartGrid, featuresOf } from './smartGrid'
 import { avgNetProfit, buildGrids, capitalUsed, maxDrawdownDepth, totalNetProfit } from './grid'
 import type { MatchResult } from './trade'
 
-/** 依据标的分位与模式，生成一份默认方案（底仓 + 大小网参数） */
+/**
+ * 依据标的的风险特征（60日均振幅 / 年化波动 / 历史最大回撤）+ 当前分位，
+ * 生成一份默认方案：底仓跟随分位，大小网按标的智能定制。
+ */
 export function makePlan(code: string, riskMode: RiskMode, weightPct = 0, enabled = true): EtfPlan {
   const meta = ETF_MAP[code]
-  const pct = meta ? computeBasePct(meta.percentile, riskMode) : 0.4
-  const g = defaultGridParams(riskMode)
+  const basePct = meta ? computeBasePct(meta.percentile, riskMode) : 0.4
+  const fallback = defaultGridParams(riskMode)
+  // 建档时就把该标的的智能推荐值写进去（之后仍随行情刷新自动重算）
+  const smart = meta ? computeSmartGrid(featuresOf(meta), meta.percentile, riskMode) : null
   return {
     code,
     weightPct,
-    basePct: pct,
+    basePct,
     riskMode,
-    small: { ...g.small },
-    large: { ...g.large },
+    small: smart ? { ...smart.small } : { ...fallback.small },
+    large: smart ? { ...smart.large } : { ...fallback.large },
     smallShare: 0.375,
     maxPoolShare: 0.5,
     basePctAuto: true,
+    smallAuto: true,
+    largeAuto: true,
     enabled,
   }
 }
@@ -49,8 +57,13 @@ export function computeEtfPlan(
   const smallBudget = round2(cashAmount * smallShare)
   const largeBudget = round2(cashAmount - smallBudget)
 
-  const smallGrids = buildGrids(meta.code, meta.refPrice, 'small', plan.small, smallBudget, fee)
-  const largeGrids = buildGrids(meta.code, meta.refPrice, 'large', plan.large, largeBudget, fee)
+  // 大小网参数：默认按该标的的真实波动特征智能定制，手动拖过则用存值
+  const grid = effectiveGrid(plan, meta, riskMode)
+  const smallSpec = grid.small
+  const largeSpec = grid.large
+
+  const smallGrids = buildGrids(meta.code, meta.refPrice, 'small', smallSpec, smallBudget, fee)
+  const largeGrids = buildGrids(meta.code, meta.refPrice, 'large', largeSpec, largeBudget, fee)
 
   const smallCapitalUsed = capitalUsed(smallGrids)
   const largeCapitalUsed = capitalUsed(largeGrids)
@@ -70,9 +83,9 @@ export function computeEtfPlan(
     cashAmount,
     smallBudget,
     largeBudget,
-    smallStep: plan.small.step,
+    smallStep: smallSpec.step,
     smallCount: smallGrids.length,
-    largeStep: plan.large.step,
+    largeStep: largeSpec.step,
     largeCount: largeGrids.length,
     smallGrids,
     largeGrids,
@@ -83,6 +96,10 @@ export function computeEtfPlan(
     smallAvgNet: avgNetProfit(smallGrids),
     largeAvgNet: avgNetProfit(largeGrids),
     totalExpectedProfit: round2(totalNetProfit(smallGrids) + totalNetProfit(largeGrids)),
+    feat: grid.feat,
+    smart: grid.smart,
+    smallAuto: grid.smallAuto,
+    largeAuto: grid.largeAuto,
   }
 }
 

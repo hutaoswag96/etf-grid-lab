@@ -55,11 +55,11 @@ etf-grid-lab/
 
 | 模型 | 关键字段 | 说明 |
 |---|---|---|
-| `EtfMeta` | code, name, market, settlement(T+0/T+1), refPrice, percentile, annualVol, category, lotSize | 标的静态档案 |
+| `EtfMeta` | code, name, market, settlement(T+0/T+1), refPrice, percentile, annualVol, atrPct, histMaxDD, category, lotSize | 标的静态档案（后两项来自真实 K 线） |
 | `FeeConfig` | commission, transferFee, minFiveExempt | 佣金率 / 规费率 / 是否免5 |
 | `GridSpec` | step, count | 单套网格步长与格数 |
 | `GridLevel` | net(small/large), index, buyPrice, sellPrice, shares, buyAmount, sellAmount, buyFee, sellFee, netProfit, status | 一格委托 |
-| `EtfPlan` | code, weightPct, basePct, riskMode, small, large, smallShare, maxPoolShare, enabled | 单标的方案 |
+| `EtfPlan` | code, weightPct, basePct, riskMode, small, large, smallAuto, largeAuto, smallShare, maxPoolShare, enabled | 单标的方案（`*Auto` 为 false 表示手动微调过） |
 | `Strategy` | id, capitalMode(shared/standalone), riskMode, totalCapital, sharedPoolTotal, fee, plans | 组合策略 |
 | `Trade` | code, net(base/small/large), side, price, shares, fee, time | 实盘流水 |
 | `PairMatch` | buyTradeId, sellTradeId, shares, buyPrice, sellPrice, netProfit, holdDays | 一买一卖配对结果 |
@@ -85,6 +85,34 @@ etf-grid-lab/
 激进： basePct = clamp(70 − 0.6 × percentile, 15, 70) / 100
 保守： basePct = clamp(55 − 0.5 × percentile, 10, 55) / 100
 ```
+
+**大小网参数 = 按每只标的的真实波动特征智能定制**（不再全场一套固定步长）
+
+三项风险特征，全部从真实前复权 K 线算出（`src/lib/risk.ts`）：
+
+| 特征 | 口径 | 作用 |
+|---|---|---|
+| `atrPct` | 近 60 个交易日 `TR / 前收` 均值；`TR = max(最高, 前收) − min(最低, 前收)`，无高低价时用 `|日涨跌幅| × 1.4` 估算 | 决定小网步长 |
+| `annualVol` | 近 250 日日收益标准差 × `√252` | 判定是否扩到大网 6 格 |
+| `histMaxDD` | 全量历史 K 线峰谷法真实最大回撤（已剔除 \|单日涨跌\| > 28% 的复权断层） | 决定大网抗跌深度 |
+
+```
+小网（等比，吃日常波段）
+激进：smallStep = clamp(round0.5%(atrPct × 0.85), 1.0%, 3.5%)
+保守：smallStep = clamp(round0.5%(atrPct × 1.25), 1.5%, 4.5%)
+格数：smallCount = clamp(round(20% / smallStep), 8, 14)
+
+大网（等差，防破网）
+激进深度：clamp(histMaxDD × (0.65 + 0.25 × percentile/100), 15%, 35%)
+保守深度：clamp(histMaxDD × (0.85 + 0.35 × percentile/100), 22%, 50%)
+格数：5 格；年化波动 ≥ 28% 或回撤 ≥ 32% 的标的自动扩到 6 格
+步长：largeStep = clamp(round0.5%(目标深度 / 格数), 2%, 10%)
+```
+
+- `round0.5%` = 四舍五入到 0.5% 最小刻度
+- 刷新行情 / 新增标的 / 切换保守激进 → 自动按新特征重算两套参数
+- 拖动小网或大网滑块即进入**手动微调**（该组参数不再随行情变化），面板上出现「恢复智能推荐」一键回退；底仓滑块同理
+- 每张保守/激进对比卡顶部都有一行**测算依据**：`依据：60日均振幅 2.3% · 历史最大回撤 -41.2% · 当前分位 4.8% → 定制小网 2.0% / 大网 7.0%`
 
 **小网（等比）**：`P[i] = P_base × (1 − step)^i`，卖出价 `P[i] ÷ (1 − step)`
 **大网（等差）**：`diff = P_base × step`，`P[i] = P_base − i × diff`，卖出价 `P[i] + diff`
@@ -221,3 +249,5 @@ GET  /api/pool/:strategyId             -> PoolSnapshot
    - `518680 金ETF` 这类近一年腰斩的标的会出现「1 年分位 4%、3 年分位 58%」的差异，属真实行情（四只黄金 ETF 走势一致，已交叉验证），不是计算 Bug。
    - 价格口径统一：列表 / 网格清单基准价 / K 线顶部「最新」都取同一份现价，真实日 K 的最后一根收盘价会同步为实时价（高低价同步扩张），所以不会出现 1.427 与 1.430 两套数字。
 5. 实盘页盈亏 / 税费 / 金额统一保留 2 位小数，与配对明细同口径，避免 1 元内尾差。
+6. **智能网格参数不是硬编码的经验值**：`atrPct / annualVol / histMaxDD` 全部来自该标的当前缓存的真实 K 线（`etf-grid-lab:series:v1`），刷新行情即刻改变；抓手只有 0.5% 的步长刻度与若干上下限。若某只标的缓存为空（如内置演示数据未刷行情），会退化为演示 K 线的特征，界面上标注「演示数据」。
+7. 大网深度受 `histMaxDD` 与当前分位共同约束，因此同一只标的在高分位时防线铺得更深（分位高 → 潜在下跌空间大），低分位时收窄；这是设计意图，不是参数漂移。
