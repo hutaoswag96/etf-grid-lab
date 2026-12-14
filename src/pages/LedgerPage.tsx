@@ -118,11 +118,138 @@ export default function LedgerPage() {
 
   const realized = matched.realizedByCode
 
+  /* 持仓拆分：底仓 vs 网格（底仓不参与网格循环，口径必须分开看） */
+  const positions = useMemo(() => {
+    const agg = (code: string, net: NetKind) => {
+      const lots = matched.openLots.filter((l) => l.code === code && l.net === net)
+      return {
+        shares: lots.reduce((s, l) => s + l.shares, 0),
+        cost: round2(lots.reduce((s, l) => s + l.cost, 0)),
+      }
+    }
+    return strategy.plans
+      .filter((p) => p.enabled)
+      .map((p) => {
+        const meta = ETF_MAP[p.code]
+        const base = agg(p.code, 'base')
+        const sm = agg(p.code, 'small')
+        const lg = agg(p.code, 'large')
+        const grid = { shares: sm.shares + lg.shares, cost: round2(sm.cost + lg.cost) }
+        const px = meta?.refPrice ?? 0
+        const mv = round2((base.shares + grid.shares) * px)
+        const target = portfolio.etfs.find((e) => e.code === p.code)?.baseShares ?? 0
+        return {
+          code: p.code,
+          name: meta?.shortName ?? p.code,
+          px,
+          base,
+          grid,
+          mv,
+          pnl: round2(mv - base.cost - grid.cost),
+          target,
+          ready: target > 0 ? Math.min(1, base.shares / target) : 0,
+        }
+      })
+  }, [strategy.plans, matched.openLots, portfolio])
+
   return (
     <div className="space-y-4">
       {toast.node}
 
       <PoolStrip />
+
+      {/* 持仓拆分：底仓 vs 网格 */}
+      <Card pad={false}>
+        <div className="px-3.5 pt-3 pb-2">
+          <SectionHeader
+            title="持仓拆分：底仓 / 网格"
+            sub="底仓是向上卖出档的货源、不参与网格循环；网格持仓才是共用池占用"
+            icon={<Wallet size={14} />}
+            right={
+              <span className="text-[10.5px] muted num">
+                合计市值 ¥
+                {money(
+                  positions.reduce((s, p) => s + p.mv, 0),
+                  0,
+                )}{' '}
+                · 浮盈{' '}
+                <span style={{ color: positions.reduce((s, p) => s + p.pnl, 0) >= 0 ? 'var(--up)' : 'var(--down)' }}>
+                  {positions.reduce((s, p) => s + p.pnl, 0) >= 0 ? '+' : '-'}¥
+                  {money(Math.abs(positions.reduce((s, p) => s + p.pnl, 0)), 0)}
+                </span>
+              </span>
+            }
+          />
+        </div>
+        <div className="overflow-auto">
+          <table className="grid-table">
+            <thead>
+              <tr>
+                <th>标的</th>
+                <th>现价</th>
+                <th>底仓份数</th>
+                <th>底仓成本</th>
+                <th>网格份数</th>
+                <th>网格成本</th>
+                <th>合计市值</th>
+                <th>浮盈</th>
+                <th>底仓建仓进度</th>
+              </tr>
+            </thead>
+            <tbody>
+              {positions.map((p) => (
+                <tr key={p.code}>
+                  <td>
+                    <span className="mono">{p.code}</span>{' '}
+                    <span className="muted text-[11px]">{p.name}</span>
+                  </td>
+                  <td className="num">{p.px.toFixed(3)}</td>
+                  <td className="num" style={{ color: 'var(--base)', fontWeight: 600 }}>
+                    {p.base.shares.toLocaleString()}
+                  </td>
+                  <td className="num">¥{money(p.base.cost, 2)}</td>
+                  <td className="num">
+                    {p.grid.shares.toLocaleString()}
+                    <span className="muted text-[10px]"> （含小/大网）</span>
+                  </td>
+                  <td className="num">¥{money(p.grid.cost, 2)}</td>
+                  <td className="num">¥{money(p.mv, 2)}</td>
+                  <td className="num" style={{ color: p.pnl >= 0 ? 'var(--up)' : 'var(--down)' }}>
+                    {p.pnl >= 0 ? '+' : '-'}¥{money(Math.abs(p.pnl), 2)}
+                  </td>
+                  <td>
+                    <div className="flex items-center gap-1.5">
+                      <div className="h-1.5 w-16 rounded-full overflow-hidden" style={{ background: 'var(--hover)' }}>
+                        <div
+                          className="h-full rounded-full"
+                          style={{
+                            width: `${(p.ready * 100).toFixed(0)}%`,
+                            background: p.ready >= 1 ? 'var(--cash)' : 'var(--base)',
+                          }}
+                        />
+                      </div>
+                      <span className="num text-[10.5px] muted">
+                        {p.base.shares.toLocaleString()} / {p.target.toLocaleString()}
+                        {p.ready >= 1 ? ' ✓' : ''}
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {!positions.length && (
+                <tr>
+                  <td colSpan={9} className="text-center muted py-6">
+                    还没有启用的标的
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+        <div className="px-3.5 py-2 text-[10.5px] muted" style={{ borderTop: '1px solid var(--border)' }}>
+          底仓份数只统计归属为「底仓」的流水；在「网格清单 → 第 0 步」里可以一键记一笔底仓买入。未记入前，这里显示 0 份。
+        </div>
+      </Card>
 
       {/* 看板 + 操作 */}
       <Card>
@@ -135,7 +262,20 @@ export default function LedgerPage() {
               <button className="btn h-7" onClick={() => setImportOpen(true)}>
                 <FileUp size={12} /> 导入交割单
               </button>
-              <button className="btn h-7" onClick={() => seedDemoTrades()}>
+              <button
+                className="btn h-7"
+                title="仅用于预览配对效果：会写入 15 笔示例流水，可随时清空"
+                onClick={() => {
+                  if (
+                    !window.confirm(
+                      '载入演示流水会写入约 15 笔「示例成交」，用于预览配对与池子流转效果。\n\n真实策略不需要它：实盘流水只由「记一笔」或「导入交割单」产生。\n\n继续载入？',
+                    )
+                  )
+                    return
+                  seedDemoTrades()
+                  toast.show('已载入演示流水（示例数据，可随时清空）')
+                }}
+              >
                 <Database size={12} /> 载入演示流水
               </button>
               <button className="btn h-7 btn-danger" onClick={() => clearTrades()}>

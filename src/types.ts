@@ -84,8 +84,10 @@ export interface FeeConfig {
 export interface GridSpec {
   /** 步长（小数，如 0.018 = 1.8%） */
   step: number
-  /** 格数 */
+  /** 向下铺的格数（买入档） */
   count: number
+  /** 基准价上方延伸的卖出格数（不给则按 +25% 目标自动推导） */
+  up?: number
 }
 
 /** 网格档位（对应表 grid_level） */
@@ -93,7 +95,10 @@ export interface GridLevel {
   id: string
   code: string
   net: 'small' | 'large'
+  /** 向下买格为正（1..N），向上卖格为负（-1..-N） */
   index: number
+  /** down=基准价下方买入档，up=基准价上方卖出档 */
+  dir?: 'down' | 'up'
   buyPrice: number
   sellPrice: number
   shares: number
@@ -223,6 +228,19 @@ export interface EtfComputation {
   largeCount: number
   smallGrids: GridLevel[]
   largeGrids: GridLevel[]
+  /** 基准价上方的卖出档（吃上涨、把底仓顺势高抛） */
+  smallUpGrids: GridLevel[]
+  largeUpGrids: GridLevel[]
+  /** 底仓份数（按参考价折算，100 整数倍） */
+  baseShares: number
+  /** 每笔固定委托份数（券商条件单只能设固定份数） */
+  smallShares: number
+  largeShares: number
+  /** 建议最小底仓保留份数（防止牛市把底仓卖光） */
+  minKeepShares: number
+  /** 各网满铺后的最大持仓上限（底仓 + 该网全部买入档） */
+  smallMaxHold: number
+  largeMaxHold: number
   smallCapitalUsed: number
   largeCapitalUsed: number
   idleCash: number

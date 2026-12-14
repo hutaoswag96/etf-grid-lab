@@ -7,9 +7,17 @@ import type {
   Strategy,
 } from '../types'
 import { ETF_MAP, corrOf } from './demoData'
-import { clamp, computeBasePct, defaultGridParams, round2, round4 } from './fee'
+import { clamp, computeBasePct, defaultGridParams, floorLot, round2, round4 } from './fee'
 import { effectiveGrid, computeSmartGrid, featuresOf } from './smartGrid'
-import { avgNetProfit, buildGrids, capitalUsed, maxDrawdownDepth, totalNetProfit } from './grid'
+import {
+  avgNetProfit,
+  buildGrids,
+  buildUpGrids,
+  capitalUsed,
+  maxDrawdownDepth,
+  totalNetProfit,
+  upCountOf,
+} from './grid'
 import type { MatchResult } from './trade'
 
 /**
@@ -28,8 +36,7 @@ export function makePlan(code: string, riskMode: RiskMode, weightPct = 0, enable
     basePct,
     riskMode,
     small: smart ? { ...smart.small } : { ...fallback.small },
-    large: smart ? { ...smart.large } : { ...fallback.large },
-    smallShare: 0.375,
+    large: smart ? { ...smart.large } : { ...fallback.large },    smallShare: 0.375,
     maxPoolShare: 0.5,
     basePctAuto: true,
     smallAuto: true,
@@ -65,6 +72,39 @@ export function computeEtfPlan(
   const smallGrids = buildGrids(meta.code, meta.refPrice, 'small', smallSpec, smallBudget, fee)
   const largeGrids = buildGrids(meta.code, meta.refPrice, 'large', largeSpec, largeBudget, fee)
 
+  /* 底仓份数 / 每笔固定份数 / 最小保留 / 最大持仓 —— 券商条件单要的 4 个数字 */
+  const baseShares = floorLot(baseAmount / meta.refPrice)
+  // 最少保留底仓的一半，防止牛市里向上卖出档把底仓卖光
+  const minKeepShares = floorLot(baseShares * 0.5)
+  const smallShares = smallGrids[0]?.shares ?? 0
+  const largeShares = largeGrids[0]?.shares ?? 0
+  const upRoom = Math.max(0, baseShares - minKeepShares)
+
+  const upCountFor = (net: 'small' | 'large', spec: typeof smallSpec, lot: number) => {
+    if (!(upRoom > 0) || lot <= 0) return 0
+    const want = spec.up ?? upCountOf(net, spec.step)
+    // 向上卖出档由底仓（扣除保留部分）供货，不能超过手头可卖的份数
+    return clamp(Math.min(want, Math.floor(upRoom / lot)), 0, 14)
+  }
+  const smallUpGrids = buildUpGrids(
+    meta.code,
+    meta.refPrice,
+    'small',
+    smallSpec.step,
+    upCountFor('small', smallSpec, smallShares),
+    smallShares,
+    fee,
+  )
+  const largeUpGrids = buildUpGrids(
+    meta.code,
+    meta.refPrice,
+    'large',
+    largeSpec.step,
+    upCountFor('large', largeSpec, largeShares),
+    largeShares,
+    fee,
+  )
+
   const smallCapitalUsed = capitalUsed(smallGrids)
   const largeCapitalUsed = capitalUsed(largeGrids)
   const idleCash = round2(cashAmount - smallCapitalUsed - largeCapitalUsed)
@@ -89,6 +129,14 @@ export function computeEtfPlan(
     largeCount: largeGrids.length,
     smallGrids,
     largeGrids,
+    smallUpGrids,
+    largeUpGrids,
+    baseShares,
+    smallShares,
+    largeShares,
+    minKeepShares,
+    smallMaxHold: baseShares + smallShares * smallGrids.length,
+    largeMaxHold: baseShares + largeShares * largeGrids.length,
     smallCapitalUsed,
     largeCapitalUsed,
     idleCash,

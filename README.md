@@ -57,8 +57,8 @@ etf-grid-lab/
 |---|---|---|
 | `EtfMeta` | code, name, market, settlement(T+0/T+1), refPrice, percentile, annualVol, atrPct, histMaxDD, category, lotSize | 标的静态档案（后两项来自真实 K 线） |
 | `FeeConfig` | commission, transferFee, minFiveExempt | 佣金率 / 规费率 / 是否免5 |
-| `GridSpec` | step, count | 单套网格步长与格数 |
-| `GridLevel` | net(small/large), index, buyPrice, sellPrice, shares, buyAmount, sellAmount, buyFee, sellFee, netProfit, status | 一格委托 |
+| `GridSpec` | step, count, up | 单套网格步长、下铺格数、基准价上方卖出格数 |
+| `GridLevel` | net(small/large), index(负=上延卖出档), dir, buyPrice, sellPrice, shares, amount/fee, netProfit, status | 一格委托（同一张网共用一个固定份数） |
 | `EtfPlan` | code, weightPct, basePct, riskMode, small, large, smallAuto, largeAuto, smallShare, maxPoolShare, enabled | 单标的方案（`*Auto` 为 false 表示手动微调过） |
 | `Strategy` | id, capitalMode(shared/standalone), riskMode, totalCapital, sharedPoolTotal, fee, plans | 组合策略 |
 | `Trade` | code, net(base/small/large), side, price, shares, fee, time | 实盘流水 |
@@ -149,6 +149,28 @@ available      = poolTotal + 已实现利润 − Σ occupied
 | 518880 | 黄金ETF | 商品避险 | T+0 | 5.850 | 80% | 15% |
 
 相关系数矩阵（日收益）：`513180×159915 = 0.72`、`513180×510880 = 0.15`、`513180×518880 = −0.12`、`159915×510500 = 0.78`…
+
+### 网格清单：先建底仓，再挂两张条件单
+
+页面按真实券商操作顺序组织，只有 2 张条件单要填，不是一长串逐笔清单：
+
+**第 0 步（置顶卡片）**：`底仓 68.6% · ¥54,896 → 119,300 份`，直接给出按 100 股取整的底仓份数，并对比已记录持仓、算出还需补多少；卡片上有「记底仓买入」一键写流水（**只在你点击时写入**）。
+
+**券商条件单（每张卡 6 个填空项）**
+
+| # | 字段 | 说明 |
+|---|---|---|
+| ① | 基准价（现价） | 券商端的触发基准价 |
+| ② | 价格区间 | 下限 = 最深买入档，上限 = **向上延伸至 +25%**（不再卡死在现价） |
+| ③ | 触发步长 | 小网填百分比（跌 X% 买 / 涨 X% 卖），大网填绝对价差（跌 X.XXX 元 买 / 涨 X.XXX 元 卖） |
+| ④ | 每笔委托数量 | 全档统一固定份数（券商网格单只支持固定份数，老版本 600→700→800 填不进去） |
+| ⑤ | 最小底仓保留 | 建议 = 底仓份数的 50%，防止牛市把底仓卖光 |
+| ⑥ | 最大持仓上限 | 底仓 + 本网全部买入档满铺份数 |
+
+- 固定份数算法：`份数 = floor(该网预算 ÷ Σ所有买入触发价 ÷ 100) × 100`，满铺占用仍落在预算内
+- 向上卖出档（`index` 为负）由底仓供货：先高抛、回落到下一档再买回，现金回流共用池；可铺格数受「底仓 − 最小保留」约束
+- 原逐格价格表降级为折叠的「模拟点位参考」，只用来估算极限占用，也可导出 CSV
+- 「确认启用」只保存策略规则与待触发网格，**不写入任何成交记录**；实盘流水只由「记一笔」或「导入交割单」产生
 
 ### 低相关经典模板不会删你的标的
 

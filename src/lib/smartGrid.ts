@@ -2,6 +2,7 @@ import type { EtfMeta, EtfPlan, GridSpec, RiskMode } from '../types'
 import { klineOf } from './demoData'
 import { clamp } from './fee'
 import { computeRiskFeatures, type RiskFeatures } from './risk'
+import { upCountOf } from './grid'
 
 /* ============================================================================
  * 智能网格参数：不再给所有标的套同一套固定步长，
@@ -103,8 +104,9 @@ export function computeSmartGrid(feat: RiskFeatures, percentile: number, mode: R
 
   return {
     mode,
-    small: { step: Number(smallStep.toFixed(4)), count: smallCount },
-    large: { step: Number(largeStep.toFixed(4)), count: largeCount },
+    // up：基准价上方也铺卖出档（默认按 +25% 上延目标反推），上涨时底仓才能顺势高抛
+    small: { step: Number(smallStep.toFixed(4)), count: smallCount, up: upCountOf('small', smallStep) },
+    large: { step: Number(largeStep.toFixed(4)), count: largeCount, up: upCountOf('large', largeStep) },
     smallDepth: Number((1 - Math.pow(1 - smallStep, smallCount)).toFixed(4)),
     largeDepth: Number((largeStep * largeCount).toFixed(4)),
     targetDepth: Number(targetDepth.toFixed(4)),

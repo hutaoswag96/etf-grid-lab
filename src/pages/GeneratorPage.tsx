@@ -1354,12 +1354,13 @@ export default function GeneratorPage() {
           <button
             className="btn btn-primary w-full justify-center h-8 mt-3"
             onClick={() => {
+              // 只固化策略规则与待触发网格，不写入任何成交记录（实盘流水由用户记一笔 / 导入交割单产生）
               updateStrategy({ updatedAt: new Date().toISOString() })
-              toast.show('已确认启用并加入实盘清单')
+              toast.show('策略已保存：仅规则与待触发网格，未写入任何成交记录')
               setUi({ page: 'orders' })
             }}
           >
-            <Check size={13} /> 确认启用并加入实盘
+            <Check size={13} /> 确认启用（保存规则，不生成成交单）
           </button>
         </Card>
 
