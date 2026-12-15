@@ -1,7 +1,6 @@
 import {
   Boxes,
   CandlestickChart,
-  Grid3x3,
   LayoutGrid,
   Moon,
   NotebookPen,
@@ -13,6 +12,7 @@ import {
 } from 'lucide-react'
 import { useStore, type PageKey } from '../store'
 import { money } from '../lib/fee'
+import { LogoMark } from './Logo'
 
 const NAV: { key: PageKey; label: string; icon: typeof LayoutGrid; hint: string }[] = [
   { key: 'generator', label: '策略生成器', icon: LayoutGrid, hint: '组合 · 大小网参数' },
@@ -31,16 +31,11 @@ export function Sidebar() {
     >
       {/* Logo */}
       <div className="px-4 pt-5 pb-4">
-        <div className="flex items-center gap-2">
-          <div
-            className="flex items-center justify-center rounded-[7px]"
-            style={{ width: 26, height: 26, background: 'var(--base)' }}
-          >
-            <Grid3x3 size={15} color="#fff" strokeWidth={2.4} />
-          </div>
+        <div className="flex items-center gap-2.5">
+          <LogoMark size={30} />
           <div className="leading-none">
             <div className="text-[13px] font-bold tracking-tight">ETF Grid Lab</div>
-            <div className="text-[10px] muted mt-1">大小交叉网格 · 共用池</div>
+            <div className="text-[10px] muted mt-1">量化网格实验室</div>
           </div>
         </div>
       </div>
