@@ -1,10 +1,10 @@
 import type { AllocMode, EtfPlan } from '../types'
-import { ETF_MAP } from './etfRegistry'
+import { ETF_MAP, corrOf } from './etfRegistry'
 import { clamp } from './fee'
 
 /* ============================================================================
  * 组合资金比例分配
- *   balanced 智能均衡：波动率反比 × 低估加权（每日风险贡献接近，红利/黄金偏多）
+ *   balanced 智能均衡：波动率反比 × 低估加权 × 低相关加分（每日风险贡献接近，独立/负相关资产偏多）
  *   value    低估优先：历史百分位越低分得越多
  *   equal    平均分配：1/N
  *   custom   自定义：用户拖动滑块后进入
@@ -19,7 +19,11 @@ export const ALLOC_LABEL: Record<AllocMode, string> = {
 }
 
 /** 单只标的在指定模式下的相对权重（>0） */
-export function rawWeight(code: string, mode: Exclude<AllocMode, 'custom'>): number {
+export function rawWeight(
+  code: string,
+  mode: Exclude<AllocMode, 'custom'>,
+  peers: string[] = [],
+): number {
   const m = ETF_MAP[code]
   if (!m) return 1
   if (mode === 'equal') return 1
@@ -28,7 +32,15 @@ export function rawWeight(code: string, mode: Exclude<AllocMode, 'custom'>): num
   const vol = Math.max(0.05, m.annualVol || 0.2)
   const riskW = 1 / vol
   const valueW = 0.6 + 0.9 * (1 - p / 100) // 分位越低越加码：p=0 → 1.5，p=100 → 0.6
-  return riskW * valueW
+  // 低相关加分：与组合内其他标的的平均相关性越低（越独立 / 负相关），权重越高
+  // avgCorr = -0.5 → ×1.53 ／ 0 → ×1.25 ／ 0.2 → ×1.14 ／ 0.7 → ×0.87 ／ 1 → ×0.70
+  const others = peers.filter((c) => c !== code)
+  let corrW = 1
+  if (others.length) {
+    const avg = others.reduce((s, c) => s + corrOf(code, c), 0) / others.length
+    corrW = clamp(1.25 - 0.55 * avg, 0.7, 1.85)
+  }
+  return riskW * valueW * corrW
 }
 
 /** 把一组数值按 0.1% 精度归一化到 100，并把尾差补到最大项 */
@@ -49,7 +61,8 @@ function normalizeTo100(raw: number[]): number[] {
 export function allocatePlans(plans: EtfPlan[], mode: Exclude<AllocMode, 'custom'>): EtfPlan[] {
   const active = plans.filter((p) => p.enabled && p.code)
   if (!active.length) return plans
-  const pcts = normalizeTo100(active.map((p) => rawWeight(p.code, mode)))
+  const codes = active.map((p) => p.code)
+  const pcts = normalizeTo100(active.map((p) => rawWeight(p.code, mode, codes)))
   const map: Record<string, number> = {}
   active.forEach((p, i) => (map[p.code] = pcts[i]))
   return plans.map((p) => (map[p.code] !== undefined ? { ...p, weightPct: map[p.code] } : p))

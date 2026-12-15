@@ -203,6 +203,24 @@ export function computePortfolio(strategy: Strategy): PortfolioResult {
 /* ============================== 相关性体检 ============================== */
 export const CORR_ALERT = 0.7
 
+export interface CorrPair {
+  a: string
+  b: string
+  corr: number
+}
+
+/** 组合内所有相关系数 > CORR_ALERT 的标的对（按相关度从高到低） */
+export function highCorrPairs(codes: string[]): CorrPair[] {
+  const out: CorrPair[] = []
+  for (let i = 0; i < codes.length; i++) {
+    for (let j = i + 1; j < codes.length; j++) {
+      const c = corrOf(codes[i], codes[j])
+      if (c > CORR_ALERT) out.push({ a: codes[i], b: codes[j], corr: c })
+    }
+  }
+  return out.sort((x, y) => y.corr - x.corr)
+}
+
 export function correlationWarnings(codes: string[]): PoolWarning[] {
   const out: PoolWarning[] = []
   for (let i = 0; i < codes.length; i++) {

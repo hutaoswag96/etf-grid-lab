@@ -561,13 +561,15 @@ export function pearson(a?: SeriesData, b?: SeriesData): number | null {
     if (v !== undefined) pairs.push([r.ret, v])
   }
   if (pairs.length < 30) return null
-  const n = pairs.length
-  const mx = pairs.reduce((s, p) => s + p[0], 0) / n
-  const my = pairs.reduce((s, p) => s + p[1], 0) / n
+  // 只取最近 250 个共同交易日（不足则用全部共同交易日）
+  const use = pairs.slice(-250)
+  const n = use.length
+  const mx = use.reduce((s, p) => s + p[0], 0) / n
+  const my = use.reduce((s, p) => s + p[1], 0) / n
   let num = 0
   let dx = 0
   let dy = 0
-  for (const [x, y] of pairs) {
+  for (const [x, y] of use) {
     num += (x - mx) * (y - my)
     dx += (x - mx) ** 2
     dy += (y - my) ** 2

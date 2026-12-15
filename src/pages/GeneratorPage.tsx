@@ -35,7 +35,7 @@ import { AddEtfModal } from '../components/AddEtfModal'
 import { ETF_MAP } from '../lib/demoData'
 import { computeBasePct, money, pct, commissionLabel, round2, round4, clamp } from '../lib/fee'
 import { computeSmartGrid, featuresOf, basisOf } from '../lib/smartGrid'
-import { buildDrawdownCurve, computeEtfPlan, correlationWarnings, CORR_ALERT } from '../lib/engine'
+import { buildDrawdownCurve, computeEtfPlan, correlationWarnings, highCorrPairs, CORR_ALERT } from '../lib/engine'
 import { CLASSIC_TEMPLATE, corrOf, customCorrPairs, getCorrOverride, isCorrApprox } from '../lib/demoData'
 import { openPositionShares } from '../lib/trade'
 import type { Palette } from '../lib/theme'
@@ -49,12 +49,12 @@ function CorrHeat() {
   if (codes.length < 2) return null
 
   const color = (c: number) => {
-    if (c > 0.85) return 'rgba(239,68,68,0.9)'
-    if (c > CORR_ALERT) return 'rgba(239,68,68,0.62)'
-    if (c > 0.45) return 'rgba(245,158,11,0.6)'
-    if (c > 0.15) return 'rgba(37,99,235,0.4)'
-    if (c >= 0) return 'rgba(16,185,129,0.42)'
-    return 'rgba(16,185,129,0.75)'
+    if (c > 0.85) return 'rgba(239,68,68,0.92)' // 高度同向（红牌）
+    if (c > CORR_ALERT) return 'rgba(239,68,68,0.66)' // >0.70 高相关
+    if (c > 0.45) return 'rgba(245,158,11,0.55)'
+    if (c >= 0.2) return 'rgba(37,99,235,0.32)'
+    if (c >= 0) return 'rgba(16,185,129,0.45)' // <0.20 低相关
+    return 'rgba(16,185,129,0.8)' // 负相关
   }
 
   const cell = 34
@@ -93,11 +93,12 @@ function CorrHeat() {
                       color: self ? 'var(--muted)' : v > 0.45 ? '#fff' : 'var(--text)',
                       fontSize: 10,
                       fontWeight: 600,
+                      boxShadow: !self && v > CORR_ALERT ? 'inset 0 0 0 1.5px #ef4444' : undefined,
                     }}
                     title={
                       isCorrApprox(r, c)
-                        ? `${r} × ${c} = ${v.toFixed(2)}（按资产类别兜底）`
-                        : `${r} × ${c} = ${v.toFixed(2)}`
+                        ? `${r} × ${c} = ${v.toFixed(2)}（无真实序列，按资产类别兜底）`
+                        : `${r} × ${c} = ${v.toFixed(2)}（近 250 共同交易日皮尔逊）`
                     }
                   >
                     {isCorrApprox(r, c) ? `≈${v.toFixed(2)}` : v.toFixed(2)}
@@ -110,17 +111,21 @@ function CorrHeat() {
       </div>
       <div className="flex items-center gap-3 mt-2 text-[10px] muted flex-wrap">
         <span className="flex items-center gap-1">
-          <i className="w-2.5 h-2.5 rounded-[2px] inline-block" style={{ background: 'rgba(239,68,68,0.9)' }} />{' '}
-          &gt;0.85 高度重合
+          <i className="w-2.5 h-2.5 rounded-[2px] inline-block" style={{ background: 'rgba(239,68,68,0.92)' }} />{' '}
+          &gt;0.70 高相关（红牌，共用池易同时吃紧）
         </span>
         <span className="flex items-center gap-1">
-          <i className="w-2.5 h-2.5 rounded-[2px] inline-block" style={{ background: 'rgba(245,158,11,0.6)' }} /> 0.45~0.70
+          <i className="w-2.5 h-2.5 rounded-[2px] inline-block" style={{ background: 'rgba(37,99,235,0.32)' }} /> 0.20~0.70
+          中性
         </span>
         <span className="flex items-center gap-1">
           <i className="w-2.5 h-2.5 rounded-[2px] inline-block" style={{ background: 'rgba(16,185,129,0.6)' }} />{' '}
-          &lt;0.15 低相关互补
+          &lt;0.20 低相关 / 负相关（互补）
         </span>
-        <span className="flex items-center gap-1">≈ 无历史数据，按资产类别兜底</span>
+        <span className="flex items-center gap-1">≈ 无真实序列，按资产类别兜底</span>
+      </div>
+      <div className="text-[10px] muted mt-1">
+        口径：各标的近 250 个共同交易日的日收益率实时计算皮尔逊相关系数（随行情刷新自动更新）。
       </div>
     </div>
   )
@@ -431,6 +436,14 @@ export default function GeneratorPage() {
   const warnings = useMemo(
     () => correlationWarnings(strategy.plans.filter((p) => p.enabled).map((p) => p.code)),
     [strategy.plans, portfolio],
+  )
+
+  /** 相关性体检（默认可见）：启用标的、高相关对、自定义相关性微调对 */
+  const [corrOpen, setCorrOpen] = useState(false)
+  const activeCodes = strategy.plans.filter((p) => p.enabled).map((p) => p.code)
+  const highPairs = highCorrPairs(activeCodes)
+  const customPairsInUse = customCorrPairs().filter((pr) =>
+    strategy.plans.some((p) => p.enabled && p.code === pr.a),
   )
 
   const budget = activeComp?.budget ?? 0
@@ -893,7 +906,7 @@ export default function GeneratorPage() {
           )}
           <span className="text-[10.5px] muted ml-auto">
             {allocMode === 'balanced'
-              ? '波动小的、估值低的自动多分，让每只每天的风险贡献差不多'
+              ? '波动小、估值低、与组合低相关的自动多分，让每只每天的风险贡献差不多'
               : allocMode === 'value'
                 ? '历史分位越低的标的自动分得越多'
                 : allocMode === 'equal'
@@ -1036,6 +1049,77 @@ export default function GeneratorPage() {
             </div>
           )}
         </div>
+        {/* ===== 组合相关性体检（默认可见，一行白话结论 + 可展开完整矩阵） ===== */}
+        <div className="mt-2.5">
+          <div
+            className="rounded-[8px] px-2.5 py-2 flex items-center gap-2 flex-wrap"
+            style={{
+              background: highPairs.length ? 'var(--large-bg)' : 'var(--cash-bg)',
+              border: `1px solid ${highPairs.length ? 'rgba(245,158,11,0.5)' : 'rgba(16,185,129,0.38)'}`,
+            }}
+          >
+            {activeCodes.length < 2 ? (
+              <span className="text-[11.5px] muted flex items-center gap-1.5">
+                <Info size={12} /> 至少勾选 2 只 ETF 才能做组合相关性体检
+              </span>
+            ) : highPairs.length ? (
+              <>
+                <AlertTriangle size={13} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                <span className="text-[12px] font-semibold leading-snug" style={{ color: 'var(--warn)' }}>
+                  ⚠️ 检测到 <span className="mono">{highPairs[0].a}</span> 与{' '}
+                  <span className="mono">{highPairs[0].b}</span> 同向波动较高（相关系数{' '}
+                  <span className="num">{highPairs[0].corr.toFixed(2)}</span>）
+                  {highPairs.length > 1 ? ` 等 ${highPairs.length} 组` : ''}，共用池容易同时吃紧
+                </span>
+              </>
+            ) : (
+              <>
+                <BadgeCheck size={13} style={{ color: 'var(--cash)', flexShrink: 0 }} />
+                <span className="text-[12px] font-semibold" style={{ color: 'var(--cash)' }}>
+                  ✅ 组合互补度
+                  {portfolio.avgCorrelation < 0.2 ? '优秀' : portfolio.avgCorrelation < 0.45 ? '良好' : '中等'}（平均相关性{' '}
+                  <span className="num">{portfolio.avgCorrelation.toFixed(2)}</span>），适合共用备用金池
+                </span>
+              </>
+            )}
+            {activeCodes.length >= 2 && (
+              <button
+                className="btn h-6 px-2 text-[11px] ml-auto shrink-0"
+                onClick={() => setCorrOpen((v) => !v)}
+              >
+                {corrOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                {corrOpen ? '收起相关系数矩阵' : '查看相关系数矩阵'}
+              </button>
+            )}
+          </div>
+
+          {corrOpen && activeCodes.length >= 2 && (
+            <div
+              className="rounded-[8px] p-3 mt-2"
+              style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+            >
+              <div className="flex items-center gap-2 flex-wrap mb-2">
+                <span className="text-[11.5px] font-semibold flex items-center gap-1.5">
+                  <Grid2x2 size={12} style={{ color: 'var(--base)' }} /> 相关系数矩阵（N×N）
+                </span>
+                <span className="text-[10.5px] muted">
+                  越接近 1 越同涨同跌；越接近 0 或为负数越互补。智能均衡分配已把「低相关加分」计入权重。
+                </span>
+              </div>
+              <CorrHeat />
+              {warnings.length > 0 && (
+                <div className="mt-2.5 pt-2.5 space-y-1" style={{ borderTop: '1px solid var(--border)' }}>
+                  {warnings.map((w, i) => (
+                    <div key={i} className="text-[10.5px] leading-relaxed" style={{ color: 'var(--text)' }}>
+                      · <b style={{ color: 'var(--danger)' }}>{w.title}</b> —— {w.detail}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
         <div className="mt-2 text-[10px] muted num">
           已启用标的占比合计{' '}
           <b style={{ color: 'var(--text)' }}>
@@ -1606,96 +1690,58 @@ export default function GeneratorPage() {
               </div>
             </Card>
 
-            {/* 相关性 + 当前标的状态 */}
-            <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] gap-4">
-              <Card>
-                <SectionHeader
-                  title="相关性体检"
-                  sub="相关性越低，越不会同时被抽血；> 0.70 会亮红牌"
-                  icon={<Grid2x2 size={14} />}
-                />
-                {warnings.length > 0 ? (
-                  <div
-                    className="rounded-[10px] p-2.5 mb-3"
-                    style={{ background: 'var(--up-bg)', border: '1px solid rgba(239,68,68,0.35)' }}
-                  >
-                    <div className="flex items-center gap-1.5 mb-1">
-                      <AlertTriangle size={13} style={{ color: 'var(--danger)' }} />
-                      <span className="text-[12px] font-semibold" style={{ color: 'var(--danger)' }}>
-                        相关性体检未通过（{warnings.length} 组）
-                      </span>
-                    </div>
-                    {warnings.map((w, i) => (
-                      <div key={i} className="text-[10.5px] leading-relaxed" style={{ color: 'var(--text)' }}>
-                        · {w.title} —— {w.detail}
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="rounded-[10px] p-2.5 mb-3" style={{ background: 'var(--cash-bg)', border: '1px solid rgba(16,185,129,0.35)' }}>
-                    <div className="flex items-center gap-1.5">
-                      <BadgeCheck size={13} style={{ color: 'var(--cash)' }} />
-                      <span className="text-[12px] font-semibold" style={{ color: 'var(--cash)' }}>
-                        相关性体检通过
-                      </span>
-                    </div>
-                    <div className="text-[10.5px] muted mt-1">
-                      所有标的相关系数 ≤ {CORR_ALERT}，共用池不会被同向同时抽血。平均相关 {portfolio.avgCorrelation.toFixed(2)}
-                    </div>
-                  </div>
-                )}
-                <CorrHeat />
-
-                {customCorrPairs().length > 0 && (
-                  <div className="mt-3 pt-3" style={{ borderTop: '1px solid var(--border)' }}>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <div className="text-[11px] muted">相关性微调（自定义标的 · 默认按资产类别兜底，可手动覆盖）</div>
-                      <span className="text-[10px] muted">-1 ~ +1</span>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                      {customCorrPairs()
-                        .filter((pr) => strategy.plans.some((p) => p.code === pr.b))
-                        .slice(0, 8)
-                        .map((pr) => {
-                          const ov = getCorrOverride(pr.a, pr.b)
-                          const approx = isCorrApprox(pr.a, pr.b)
-                          return (
-                            <div
-                              key={`${pr.a}-${pr.b}`}
-                              className="flex items-center gap-1.5 px-2 py-1 rounded-[6px]"
-                              style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+            {/* 自定义标的相关性微调（完整矩阵已上移到组合区默认可见）+ 当前标的状态 */}
+            <div
+              className={`grid grid-cols-1 ${customPairsInUse.length ? 'xl:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]' : ''} gap-4`}
+            >
+              {customPairsInUse.length > 0 && (
+                <Card>
+                  <SectionHeader
+                    title="相关性微调（自定义标的）"
+                    sub="默认按近 250 日真实收益率算皮尔逊；无真实序列时按资产类别兜底，可手动覆盖"
+                    icon={<Grid2x2 size={14} />}
+                    right={<span className="text-[10px] muted">-1 ~ +1</span>}
+                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {customPairsInUse.slice(0, 8).map((pr) => {
+                      const ov = getCorrOverride(pr.a, pr.b)
+                      const approx = isCorrApprox(pr.a, pr.b)
+                      return (
+                        <div
+                          key={`${pr.a}-${pr.b}`}
+                          className="flex items-center gap-1.5 px-2 py-1 rounded-[6px]"
+                          style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+                        >
+                          <span className="text-[10.5px] truncate flex-1 min-w-0">
+                            <span className="mono">{pr.a}</span>
+                            <span className="muted"> × </span>
+                            <span className="mono">{pr.b}</span>
+                            {approx && <span className="muted"> (类别兜底)</span>}
+                          </span>
+                          <input
+                            type="number"
+                            className="input h-[22px] px-1 w-[54px] text-[11px] num text-right"
+                            step={0.05}
+                            min={-1}
+                            max={1}
+                            value={Number(pr.corr.toFixed(2))}
+                            onChange={(e) => setCorr(pr.a, pr.b, Number(e.target.value))}
+                          />
+                          {ov !== undefined && (
+                            <button
+                              className="btn btn-ghost h-5 px-1 text-[10px]"
+                              onClick={() => setCorr(pr.a, pr.b, null)}
+                              title="恢复按类别兜底"
                             >
-                              <span className="text-[10.5px] truncate flex-1 min-w-0">
-                                <span className="mono">{pr.a}</span>
-                                <span className="muted"> × </span>
-                                <span className="mono">{pr.b}</span>
-                                {approx && <span className="muted"> (类别兜底)</span>}
-                              </span>
-                              <input
-                                type="number"
-                                className="input h-[22px] px-1 w-[54px] text-[11px] num text-right"
-                                step={0.05}
-                                min={-1}
-                                max={1}
-                                value={Number(pr.corr.toFixed(2))}
-                                onChange={(e) => setCorr(pr.a, pr.b, Number(e.target.value))}
-                              />
-                              {ov !== undefined && (
-                                <button
-                                  className="btn btn-ghost h-5 px-1 text-[10px]"
-                                  onClick={() => setCorr(pr.a, pr.b, null)}
-                                  title="恢复按类别兜底"
-                                >
-                                  重置
-                                </button>
-                              )}
-                            </div>
-                          )
-                        })}
-                    </div>
+                              重置
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })}
                   </div>
-                )}
-              </Card>
+                </Card>
+              )}
 
               <Card>
                 <SectionHeader
