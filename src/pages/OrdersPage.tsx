@@ -16,6 +16,7 @@ import { useStore } from '../store'
 import type { GridLevel } from '../types'
 import { Card, SectionHeader, Segmented, useToast, Badge } from '../components/ui'
 import { money, pct, round2, calcFee } from '../lib/fee'
+import { OrderTicketCard, buildTicket } from '../components/OrderTicket'
 import { openPositionShares } from '../lib/trade'
 
 function downloadCsv(filename: string, rows: string[][]) {
@@ -30,35 +31,6 @@ function downloadCsv(filename: string, rows: string[][]) {
 }
 
 const num = (v: number) => v.toLocaleString('zh-CN')
-
-/* ---------------------------- 条件单填空项 ---------------------------- */
-function Field({
-  k,
-  v,
-  hint,
-  color,
-}: {
-  k: string
-  v: string
-  hint?: string
-  color?: string
-}) {
-  return (
-    <div className="py-[5px]" style={{ borderBottom: '1px dashed var(--border)' }}>
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="text-[10.5px] muted shrink-0">{k}</span>
-        <span className="text-[12px] font-semibold num text-right" style={{ color: color ?? 'var(--text)' }}>
-          {v}
-        </span>
-      </div>
-      {hint && (
-        <div className="text-[9.5px] text-right mt-[1px]" style={{ color: 'var(--muted)' }}>
-          {hint}
-        </div>
-      )}
-    </div>
-  )
-}
 
 export default function OrdersPage() {
   const { strategy, portfolio, matched, ui, setUi, updatePlan, pool, addTrade } = useStore()
@@ -130,33 +102,6 @@ export default function OrdersPage() {
     }
   }
 
-  const ticket = (which: 'small' | 'large') => {
-    const isSmall = which === 'small'
-    const down = isSmall ? active.smallGrids : active.largeGrids
-    const up = isSmall ? active.smallUpGrids : active.largeUpGrids
-    const step = isSmall ? active.smallStep : active.largeStep
-    const shares = isSmall ? active.smallShares : active.largeShares
-    const minKeep = active.minKeepShares
-    const maxHold = isSmall ? active.smallMaxHold : active.largeMaxHold
-    const lower = isSmall ? smallLower : largeLower
-    const upper = isSmall ? smallUpper : largeUpper
-    const diff = Number((price * step).toFixed(3))
-    const stepText = isSmall
-      ? `跌 ${pct(step, 1)} 买 / 涨 ${pct(step, 1)} 卖`
-      : `跌 ${diff.toFixed(3)} 元 买 / 涨 ${diff.toFixed(3)} 元 卖`
-    const text = [
-      `【${meta.code} ${meta.shortName} · ${isSmall ? '小网（等比）' : '大网（等差）'} 条件单】`,
-      `基准价（现价）：${price.toFixed(3)}`,
-      `价格区间：${lower.toFixed(3)} ~ ${upper.toFixed(3)}`,
-      `触发步长：${stepText}`,
-      `每笔委托数量：${num(shares)} 份（固定）`,
-      `最小底仓保留：${num(minKeep)} 份`,
-      `最大持仓上限：${num(maxHold)} 份`,
-      `（先买底仓 ${num(active.baseShares)} 份；建议开启「回落拐点」确认）`,
-    ].join('\n')
-    return { isSmall, down, up, step, shares, minKeep, maxHold, lower, upper, stepText, text }
-  }
-
   const exportCsv = () => {
     const rows: string[][] = [
       ['方向', '网格序号', '买入触发价', '卖出触发价', '委托份数', '预计买入金额', '手续费(买+卖)', '单格预估净利', '净收益率', '状态'],
@@ -189,8 +134,8 @@ export default function OrdersPage() {
     toast.show('已导出 CSV')
   }
 
-  const smallT = ticket('small')
-  const largeT = ticket('large')
+  const smallT = buildTicket(active, 'small')
+  const largeT = buildTicket(active, 'large')
 
   return (
     <div className="space-y-4">
@@ -367,67 +312,8 @@ export default function OrdersPage() {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {[smallT, largeT].map((t) => {
-              const color = t.isSmall ? 'var(--small)' : 'var(--large)'
-              const bg = t.isSmall ? 'var(--small-bg)' : 'var(--large-bg)'
-              return (
-                <div
-                  key={t.isSmall ? 'small' : 'large'}
-                  className="rounded-[10px] p-3"
-                  style={{ background: 'var(--card)', border: `1px solid ${color}`, boxShadow: '0 1px 2px rgba(15,23,42,0.04)' }}
-                >
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className="w-1.5 h-4 rounded-full shrink-0"
-                        style={{ background: color }}
-                      />
-                      <span className="text-[12px] font-semibold truncate" style={{ color }}>
-                        {t.isSmall ? '小网 · 等比' : '大网 · 等差'}
-                      </span>
-                      <span className="chip shrink-0" style={{ background: bg, color }}>
-                        {pct(t.step, 1)} × {t.down.length} 格
-                      </span>
-                    </div>
-                    <button className="btn btn-ghost h-5 px-1.5 text-[10px]" onClick={() => copy(t.text, t.isSmall ? '小网参数' : '大网参数')}>
-                      <Copy size={10} /> 复制
-                    </button>
-                  </div>
-
-                  <Field k="① 基准价（现价）" v={`${price.toFixed(3)} 元`} hint="App 里填「当前价 / 触发基准价」" />
-                  <Field
-                    k="② 价格区间"
-                    v={`${t.lower.toFixed(3)} ~ ${t.upper.toFixed(3)}`}
-                    hint={`下 -${((1 - t.lower / price) * 100).toFixed(1)}% / 上 +${(((t.upper - price) / price) * 100).toFixed(1)}%（高抛档 ${t.up.length} 个${t.up.length < 3 ? '，受底仓份数限制' : ''}）`}
-                    color={color}
-                  />
-                  <Field
-                    k="③ 触发步长"
-                    v={t.stepText}
-                    hint={t.isSmall ? '等比：卖价 = 买价 ÷ (1 − 步长)' : `等差：每格固定 ${(price * t.step).toFixed(3)} 元价差`}
-                  />
-                  <Field
-                    k="④ 每笔委托数量"
-                    v={`${num(t.shares)} 份（固定）`}
-                    hint="所有档位同一份数，100 的整数倍"
-                  />
-                  <Field
-                    k="⑤ 最小底仓保留"
-                    v={`${num(t.minKeep)} 份`}
-                    hint="跌到深处也不卖破这个数，防止把底仓卖光"
-                  />
-                  <Field
-                    k="⑥ 最大持仓上限"
-                    v={`${num(t.maxHold)} 份`}
-                    hint={`底仓 ${num(active.baseShares)} + 本网 ${t.down.length} 格满铺`}
-                  />
-
-                  <div className="mt-2 text-[9.5px] muted leading-relaxed">
-                    建议开启「回落拐点 / 反弹确认」再触发，避免单边行情里机械连挂；两张单互不干扰，先挂大网再挂小网。
-                  </div>
-                </div>
-              )
-            })}
+            <OrderTicketCard comp={active} net="small" onCopy={copy} />
+            <OrderTicketCard comp={active} net="large" onCopy={copy} />
           </div>
 
           <Card>

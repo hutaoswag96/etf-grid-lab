@@ -1,6 +1,7 @@
 import type { DataPort, PoolSnapshot, Strategy, Trade } from '../types'
 import { makePlan } from './engine'
 import { CLASSIC_TEMPLATE } from './demoData'
+import { allocatePlans } from './allocate'
 
 const K_STRATEGY = 'etf-grid-lab:strategy:v1'
 const K_TRADES = 'etf-grid-lab:trades:v1'
@@ -17,10 +18,11 @@ export function createDefaultStrategy(): Strategy {
     updatedAt: new Date().toISOString(),
     capitalMode: 'shared',
     riskMode: 'aggressive',
+    allocMode: 'balanced',
     totalCapital,
     sharedPoolTotal: 0, // 0 = 按各标的非底仓现金自动汇总
     fee: { commission: 0.00008, transferFee: 0, minFiveExempt: true },
-    plans,
+    plans: allocatePlans(plans, 'balanced'),
     note: '恒生科技 + 上证红利 + 黄金，低相关互补，最大化共用备用金周转率',
   }
 }
@@ -33,6 +35,11 @@ export const storage = {
       if (!raw) return createDefaultStrategy()
       const parsed = JSON.parse(raw) as Strategy
       if (!parsed.plans?.length) return createDefaultStrategy()
+      // 老存档没有 allocMode：默认按「智能均衡」重排一次，保证占比之和严格 100%
+      if (!parsed.allocMode) {
+        parsed.allocMode = 'balanced'
+        parsed.plans = allocatePlans(parsed.plans, 'balanced')
+      }
       return parsed
     } catch {
       return createDefaultStrategy()

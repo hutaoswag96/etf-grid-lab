@@ -1,6 +1,7 @@
 import { StoreProvider, useStore } from './store'
 import { Sidebar, MobileTabBar } from './components/Sidebar'
 import { TopBar, KpiCards } from './components/TopBar'
+import { EtfSwitcher } from './components/EtfSwitcher'
 import GeneratorPage from './pages/GeneratorPage'
 import OrdersPage from './pages/OrdersPage'
 import LedgerPage from './pages/LedgerPage'
@@ -14,6 +15,7 @@ function Shell() {
       <main className="flex-1 min-w-0 px-3.5 md:px-6 py-4 pb-24 md:pb-6" style={{ maxWidth: 1560 }}>
         <TopBar />
         <KpiCards />
+        <EtfSwitcher />
         <div key={ui.page} className="animate-in">
           {ui.page === 'generator' && <GeneratorPage />}
           {ui.page === 'orders' && <OrdersPage />}

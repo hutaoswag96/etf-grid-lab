@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import type {
+  AllocMode,
   ColorScheme,
   EtfCategory,
   EtfMeta,
@@ -13,6 +14,7 @@ import { computeKpi, computePortfolio, makePlan, type PortfolioResult } from './
 import { computePool, matchTrades, type MatchResult } from './lib/trade'
 import { storage } from './lib/storage'
 import { computeBasePct, calcFee, round2 } from './lib/fee'
+import { allocatePlans, setPlanWeight } from './lib/allocate'
 import { computeSmartGrid, featuresOf } from './lib/smartGrid'
 import { palette, type Palette } from './lib/theme'
 import {
@@ -62,6 +64,10 @@ interface Store {
   updateStrategy: (patch: Partial<Strategy>) => void
   updatePlan: (code: string, patch: Partial<EtfPlan>) => void
   applyRiskMode: (mode: RiskMode) => void
+  /** 一键智能分配各标的占比（balanced / value / equal），总和恒为 100% */
+  allocate: (mode: AllocMode) => void
+  /** 手动拖某只占比：其余标的自动分摊剩余部分，总和仍为 100%，模式转为 custom */
+  setWeight: (code: string, value: number) => void
   addEtf: (code: string, weightPct?: number) => void
   addCustomEtf: (input: CustomEtfInput) => string
   editEtf: (code: string, patch: Partial<EtfMeta>) => void
@@ -134,10 +140,30 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const updatePlan = useCallback((code: string, patch: Partial<EtfPlan>) => {
+    setStrategyRaw((s) => {
+      let plans = s.plans.map((p) => (p.code === code ? { ...p, ...patch } : p))
+      // 勾选 / 取消勾选后，非自定义模式自动重算占比，保证总和恒为 100%
+      const mode = s.allocMode ?? 'balanced'
+      if (patch.enabled !== undefined && mode !== 'custom') plans = allocatePlans(plans, mode)
+      return { ...s, updatedAt: new Date().toISOString(), plans }
+    })
+  }, [])
+
+  const allocate = useCallback((mode: AllocMode) => {
     setStrategyRaw((s) => ({
       ...s,
+      allocMode: mode,
       updatedAt: new Date().toISOString(),
-      plans: s.plans.map((p) => (p.code === code ? { ...p, ...patch } : p)),
+      plans: mode === 'custom' ? s.plans : allocatePlans(s.plans, mode),
+    }))
+  }, [])
+
+  const setWeight = useCallback((code: string, value: number) => {
+    setStrategyRaw((s) => ({
+      ...s,
+      allocMode: 'custom',
+      updatedAt: new Date().toISOString(),
+      plans: setPlanWeight(s.plans, code, value),
     }))
   }, [])
 
@@ -167,10 +193,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const addEtf = useCallback((code: string, weightPct = 20) => {
     setStrategyRaw((s) => {
       if (s.plans.some((p) => p.code === code)) return s
+      const plans = [...s.plans, makePlan(code, s.riskMode, weightPct)]
+      const mode = s.allocMode ?? 'balanced'
       return {
         ...s,
         updatedAt: new Date().toISOString(),
-        plans: [...s.plans, makePlan(code, s.riskMode, weightPct)],
+        plans: mode === 'custom' ? plans : allocatePlans(plans, mode),
       }
     })
   }, [])
@@ -197,10 +225,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       invalidateKline(code)
       setStrategyRaw((s) => {
         if (s.plans.some((p) => p.code === code)) return s
+        const plans = [...s.plans, makePlan(code, s.riskMode, 20)]
+        const mode = s.allocMode ?? 'balanced'
         return {
           ...s,
           updatedAt: new Date().toISOString(),
-          plans: [...s.plans, makePlan(code, s.riskMode, 20)],
+          plans: mode === 'custom' ? plans : allocatePlans(plans, mode),
         }
       })
       return code
@@ -216,10 +246,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         const meta = applySeries(data)
         setStrategyRaw((s) => {
           if (s.plans.some((p) => p.code === data.code)) return s
+          const plans = [...s.plans, makePlan(data.code, s.riskMode, 20)]
+          const mode = s.allocMode ?? 'balanced'
           return {
             ...s,
             updatedAt: new Date().toISOString(),
-            plans: [...s.plans, makePlan(data.code, s.riskMode, 20)],
+            plans: mode === 'custom' ? plans : allocatePlans(plans, mode),
           }
         })
         return {
@@ -262,11 +294,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const removeEtf = useCallback((code: string) => {
-    setStrategyRaw((s) => ({
-      ...s,
-      updatedAt: new Date().toISOString(),
-      plans: s.plans.filter((p) => p.code !== code),
-    }))
+    setStrategyRaw((s) => {
+      const plans = s.plans.filter((p) => p.code !== code)
+      const mode = s.allocMode ?? 'balanced'
+      return {
+        ...s,
+        updatedAt: new Date().toISOString(),
+        plans: mode === 'custom' ? plans : allocatePlans(plans, mode),
+      }
+    })
   }, [])
 
   const loadTemplate = useCallback(
@@ -310,10 +346,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setStrategyRaw((s) => {
         const baseName = (s.name || '当前组合').replace(/( · 已追加经典模板)+$/, '')
         return {
-        ...s,
-        name: mode === 'append' ? `${baseName} · 已追加经典模板` : '低相关互补经典组合',
-        updatedAt: new Date().toISOString(),
-        plans: next,
+          ...s,
+          name: mode === 'append' ? `${baseName} · 已追加经典模板` : '低相关互补经典组合',
+          updatedAt: new Date().toISOString(),
+          // 模板套用后按「智能均衡」自动分配占比（与傻瓜模式的默认逻辑一致）
+          allocMode: 'balanced',
+          plans: allocatePlans(next, 'balanced'),
         }
       })
       return { plans: prev, name: prevName }
@@ -432,6 +470,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     updateStrategy,
     updatePlan,
     applyRiskMode,
+    allocate,
+    setWeight,
     addEtf,
     addCustomEtf,
     editEtf,

@@ -13,6 +13,8 @@ export type NetKind = 'base' | 'small' | 'large'
 export type Side = 'buy' | 'sell'
 export type ColorScheme = 'cn' | 'us'
 export type Theme = 'light' | 'dark'
+/** 组合资金分配模式：balanced=智能均衡（波动率反比×低估加权），value=低估优先，equal=平均，custom=手动 */
+export type AllocMode = 'balanced' | 'value' | 'equal' | 'custom'
 
 /** 资产类别：决定默认波动率与相关性兜底规则 */
 export type EtfCategory =
@@ -146,6 +148,8 @@ export interface Strategy {
   updatedAt: string
   capitalMode: CapitalMode
   riskMode: RiskMode
+  /** 各标的资金占比的分配方式（默认 balanced；用户拖动权重滑块后变 custom） */
+  allocMode?: AllocMode
   totalCapital: number
   /** 全局备用金总量（共用池）。0 表示按各标现金自动汇总 */
   sharedPoolTotal: number
