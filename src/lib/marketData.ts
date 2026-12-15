@@ -722,3 +722,124 @@ function parseTencentHint(raw: any): EtfSearchItem[] {
   }
   return out.slice(0, 12)
 }
+
+/* ====================== 5 分钟 K 线（自动记账引擎用） ====================== */
+export interface FiveMinBar {
+  /** 东财口径时间字符串（如 2026-12-15 13:50） */
+  time: string
+  /** 该 5 分钟 K 线的结束时间（毫秒时间戳，+08:00 解析） */
+  ts: number
+  open: number
+  high: number
+  low: number
+  close: number
+  volume: number
+}
+
+/** 东财 5 分钟 K 线（klt=5, fqt=1 前复权） */
+const EM_KLINE_5M = (secid: string, lmt = 1000) =>
+  `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=5&fqt=1&end=20500101&lmt=${lmt}`
+
+/** 腾讯 5 分钟 K 线（兜底） */
+const TX_KLINE_5M = (symbol: string, lmt = 800) =>
+  `https://ifzq.gtimg.cn/appstock/app/kline/mkline?param=${symbol},m5,,${lmt}`
+
+function parseCnTime(s: string): number {
+  const m = String(s).match(/^(\d{4})-?(\d{2})-?(\d{2})[ T]?(\d{2}):?(\d{2})/)
+  if (!m) return NaN
+  return new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:00+08:00`).getTime()
+}
+
+function pickEmKline5(j: any): FiveMinBar[] {
+  const rows: string[] = j?.data?.klines
+  if (!Array.isArray(rows)) return []
+  const out: FiveMinBar[] = []
+  for (const line of rows) {
+    const f = String(line).split(',')
+    if (f.length < 6) continue
+    const ts = parseCnTime(f[0])
+    const open = Number(f[1])
+    const close = Number(f[2])
+    const high = Number(f[3])
+    const low = Number(f[4])
+    const volume = Number(f[5]) || 0
+    if (!Number.isFinite(ts) || !(open > 0) || !(close > 0)) continue
+    out.push({
+      time: f[0],
+      ts,
+      open,
+      close,
+      high: Math.max(high, open, close),
+      low: Math.min(low > 0 ? low : open, open, close),
+      volume,
+    })
+  }
+  return out.sort((a, b) => a.ts - b.ts)
+}
+
+function pickTencentKline5(j: any, symbol: string): FiveMinBar[] {
+  const data = j?.data?.[symbol]
+  const rows: any[] = data?.m5 || data?.m5kline || []
+  if (!Array.isArray(rows)) return []
+  const out: FiveMinBar[] = []
+  for (const r of rows) {
+    if (!Array.isArray(r) || r.length < 6) continue
+    const ts = parseCnTime(String(r[0]))
+    const open = Number(r[1])
+    const close = Number(r[2])
+    const high = Number(r[3])
+    const low = Number(r[4])
+    const volume = Number(r[5]) || 0
+    if (!Number.isFinite(ts) || !(open > 0) || !(close > 0)) continue
+    out.push({
+      time: `${String(r[0]).slice(0, 4)}-${String(r[0]).slice(4, 6)}-${String(r[0]).slice(6, 8)} ${String(r[0]).slice(8, 10)}:${String(r[0]).slice(10, 12)}`,
+      ts,
+      open,
+      close,
+      high: Math.max(high, open, close),
+      low: Math.min(low > 0 ? low : open, open, close),
+      volume,
+    })
+  }
+  return out.sort((a, b) => a.ts - b.ts)
+}
+
+/**
+ * 拉取单只 ETF 的 5 分钟 K 线：东财直连 → 东财 JSONP → 腾讯 m5 → 自建代理。
+ * 仅对已启用策略的标的调用，不请求全市场。
+ */
+export async function fetchFiveMinBars(input: string): Promise<FiveMinBar[]> {
+  const parsed = parseCode(input)
+  if (!parsed) throw new Error('请输入 6 位 ETF 代码')
+  const { secid } = parsed
+  const symbol = symbolOf(parsed.code)
+
+  try {
+    const j = await fetchJson(EM_KLINE_5M(secid), 15000)
+    const bars = pickEmKline5(j)
+    if (bars.length) return bars
+  } catch {
+    /* 继续兜底 */
+  }
+  try {
+    const j = await jsonp(EM_KLINE_5M(secid), 'cb', 10000)
+    const bars = pickEmKline5(j)
+    if (bars.length) return bars
+  } catch {
+    /* 继续兜底 */
+  }
+  try {
+    const j = await fetchJson(TX_KLINE_5M(symbol), 15000)
+    const bars = pickTencentKline5(j, symbol)
+    if (bars.length) return bars
+  } catch {
+    /* 继续兜底 */
+  }
+  try {
+    const bars = await viaProxy(EM_KLINE_5M(secid), pickEmKline5)
+    if (bars.length) return bars
+  } catch {
+    /* ignore */
+  }
+  throw new Error('5分钟K线获取失败（东财/腾讯/代理均不可用）')
+}

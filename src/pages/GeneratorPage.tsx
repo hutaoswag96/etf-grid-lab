@@ -370,6 +370,7 @@ export default function GeneratorPage() {
     setCorr,
     refreshQuotes,
     addTrade,
+    confirmEnable,
   } = useStore()
   const toast = useToast()
 
@@ -685,9 +686,9 @@ export default function GeneratorPage() {
   }
 
   const enableStrategy = () => {
-    // 只固化策略规则与待触发网格，不写入任何成交记录
-    updateStrategy({ updatedAt: new Date().toISOString() })
-    toast.show('策略已保存：只存规则与待触发网格，没有生成任何成交单')
+    // 只固化策略规则、待触发网格与启用时间（5分钟自动记账的起点），不写入任何成交记录
+    confirmEnable()
+    toast.show('策略已启用：只保存规则与启用时间，没有生成任何成交单')
   }
 
   const styleActive = strategy.riskMode === 'conservative'

@@ -1,25 +1,35 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Activity,
   ArrowDownLeft,
   ArrowUpRight,
   BookOpen,
   Database,
   FileUp,
+  Pencil,
   Plus,
+  RefreshCw,
   Trash2,
   Wallet,
   X,
 } from 'lucide-react'
 import { useStore } from '../store'
 import type { NetKind, Side, Trade } from '../types'
-import { Card, SectionHeader, Segmented, Select, NumberField, Modal, useToast, Badge } from '../components/ui'
+import { Card, SectionHeader, Segmented, Select, NumberField, Modal, Toggle, useToast, Badge } from '../components/ui'
 import { PoolStrip } from '../components/TopBar'
 import { ETF_MAP } from '../lib/demoData'
 import { calcFee, money, pct, round2 } from '../lib/fee'
+import { openPositionShares } from '../lib/trade'
 import { computePool } from '../lib/trade'
 
 const NET_LABEL: Record<NetKind, string> = { base: '底仓', small: '小网', large: '大网' }
 const NET_COLOR: Record<NetKind, string> = { base: 'var(--base)', small: 'var(--small)', large: 'var(--large)' }
+const SOURCE_LABEL: Record<string, string> = {
+  auto: '自动同步 (5m K线)',
+  calibrate: '持仓校准',
+  demo: '演示数据',
+  import: 'CSV 导入',
+}
 
 /* ------------------------- 券商交割单 CSV 解析 ------------------------- */
 type ParsedRow = Omit<Trade, 'id' | 'strategyId'> & { raw: string; error?: string }
@@ -74,14 +84,47 @@ function parseBrokerCsv(text: string): ParsedRow[] {
   })
 }
 
+const toLocalInput = (iso: string) => {
+  const d = new Date(iso)
+  if (isNaN(d.getTime())) return ''
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+}
+
 export default function LedgerPage() {
-  const { strategy, trades, matched, portfolio, pool, kpi, addTrade, deleteTrade, seedDemoTrades, clearTrades } =
-    useStore()
+  const {
+    strategy,
+    trades,
+    matched,
+    portfolio,
+    pool,
+    kpi,
+    addTrade,
+    updateTrade,
+    deleteTrade,
+    seedDemoTrades,
+    clearTrades,
+    autoSync,
+    autoSyncing,
+    syncReport,
+    syncFiveMin,
+    setAutoOnOpen,
+    calibratePositions,
+  } = useStore()
   const toast = useToast()
   const [open, setOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [parsed, setParsed] = useState<ParsedRow[]>([])
   const fileRef = useRef<HTMLInputElement>(null)
+  const [calOpen, setCalOpen] = useState(false)
+  const [calTargets, setCalTargets] = useState<Record<string, string>>({})
+  const [editing, setEditing] = useState<Trade | null>(null)
+  const [editForm, setEditForm] = useState<{ price: number; shares: number; fee: number; time: string; note: string }>({
+    price: 0,
+    shares: 0,
+    fee: 0,
+    time: '',
+    note: '',
+  })
 
   const codes = strategy.plans.map((p) => p.code)
   const [form, setForm] = useState<{
@@ -152,11 +195,139 @@ export default function LedgerPage() {
       })
   }, [strategy.plans, matched.openLots, portfolio])
 
+  /* ---------- 5 分钟自动记账：打开页面自动同步一次 ---------- */
+  const openSharesMap = useMemo(() => openPositionShares(matched), [matched])
+  const autoRan = useRef(false)
+  useEffect(() => {
+    if (!autoSync.autoOnOpen || autoRan.current) return
+    autoRan.current = true
+    let alive = true
+    syncFiveMin().then((r) => {
+      if (alive && r.added > 0) toast.show(r.message)
+    })
+    return () => {
+      alive = false
+    }
+  }, [autoSync.autoOnOpen, syncFiveMin, toast])
+
+  const openCalibrate = () => {
+    const init: Record<string, string> = {}
+    for (const e of portfolio.etfs) init[e.code] = String(openSharesMap[e.code] ?? 0)
+    setCalTargets(init)
+    setCalOpen(true)
+  }
+
+  const openEdit = (t: Trade) => {
+    setEditing(t)
+    setEditForm({
+      price: t.price,
+      shares: t.shares,
+      fee: t.fee,
+      time: toLocalInput(t.time),
+      note: t.note ?? '',
+    })
+  }
+
   return (
     <div className="space-y-4">
       {toast.node}
 
       <PoolStrip />
+
+      {/* ====================== 5 分钟 K 线自动记账 ====================== */}
+      <Card>
+        <div className="flex items-start justify-between gap-2 flex-wrap">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <Activity size={14} style={{ color: 'var(--base)' }} />
+              <span className="section-title">5 分钟 K 线自动记账</span>
+              <Badge color="var(--base)" bg="var(--base-bg)">
+                半自动 / 全自动
+              </Badge>
+            </div>
+            <div className="text-[10.5px] muted mt-1 leading-relaxed">
+              只拉取已启用标的的 5 分钟 K 线：阴线按 open→high→low→close、阳线按 open→low→high→close 逐根回放网格触发；
+              买入占用共用池，卖出本金+利润回流。自动流水标记「自动同步 (5m K线)」，可随时改价或删除。
+            </div>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap shrink-0">
+            <Toggle
+              checked={autoSync.autoOnOpen}
+              onChange={(v) => {
+                setAutoOnOpen(v)
+                toast.show(v ? '已开启：每次打开实盘页自动同步 5 分钟行情' : '已关闭「打开页面自动同步」')
+              }}
+              label="每次打开页面自动同步"
+            />
+            <button
+              className="btn btn-primary h-7"
+              disabled={autoSyncing}
+              onClick={async () => {
+                const r = await syncFiveMin()
+                toast.show(r.message)
+              }}
+            >
+              <RefreshCw size={12} className={autoSyncing ? 'animate-spin' : ''} />{' '}
+              {autoSyncing ? '同步中…' : '同步最新成交（5分钟K线）'}
+            </button>
+            <button className="btn h-7" onClick={openCalibrate} title="按券商 App 实际持仓份数一键抹平差异">
+              <Pencil size={12} /> 校准持仓份数
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-2.5 flex items-center gap-x-2 gap-y-1.5 flex-wrap text-[10.5px] num">
+          {portfolio.etfs.map((e) => {
+            const st = autoSync.codes[e.code]
+            return (
+              <span
+                key={e.code}
+                className="px-2 py-1 rounded-[6px]"
+                style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+              >
+                <span className="mono" style={{ color: 'var(--text)' }}>
+                  {e.code}
+                </span>{' '}
+                {st?.lastSyncedAt ? (
+                  <span className="muted">
+                    最后回放{' '}
+                    {new Date(st.lastSyncedAt).toLocaleString('zh-CN', {
+                      month: '2-digit',
+                      day: '2-digit',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                ) : (
+                  <span className="muted">尚未回放</span>
+                )}
+                {!!st?.lastAdded && <span style={{ color: 'var(--cash)' }}> · 新增 {st.lastAdded} 笔</span>}
+                {st?.lastError && <span style={{ color: 'var(--danger)' }}> · {st.lastError}</span>}
+              </span>
+            )
+          })}
+          {!portfolio.etfs.length && <span className="muted">没有已启用的标的</span>}
+        </div>
+
+        {syncReport && (
+          <div
+            className="mt-2 text-[10.5px] leading-relaxed"
+            style={{ color: syncReport.failed ? 'var(--warn)' : 'var(--cash)' }}
+          >
+            最近同步 {new Date(syncReport.at).toLocaleTimeString('zh-CN')} · {syncReport.message}
+            {syncReport.stats
+              .filter((x) => x.scanned > 0)
+              .map((x) => ` ｜ ${x.code} 扫 ${x.scanned} 根 → 买 ${x.buys} / 卖 ${x.sells}`)
+              .join('')}
+          </div>
+        )}
+
+        <div className="mt-1.5 text-[10px] muted leading-relaxed">
+          回放起点：上次已同步时间 ＞ 策略启用时间
+          {autoSync.enabledAt ? `（${new Date(autoSync.enabledAt).toLocaleString('zh-CN')}）` : '（未记录时默认从当日 00:00 起）'}
+          ；每只标的分开记录最后回放时间，只增量回放更新的 5 分钟 K 线，不重复记账。自动记账只处理已启用标的的向下买入/卖出档。
+        </div>
+      </Card>
 
       {/* 持仓拆分：底仓 vs 网格 */}
       <Card pad={false}>
@@ -318,6 +489,15 @@ export default function LedgerPage() {
                     <Badge color={NET_COLOR[t.net]} bg={`${NET_COLOR[t.net]}18`}>
                       {NET_LABEL[t.net]}
                     </Badge>
+                    {t.source && SOURCE_LABEL[t.source] && (
+                      <div
+                        className="text-[9px] mt-0.5"
+                        style={{ color: t.source === 'auto' ? 'var(--small)' : 'var(--muted)' }}
+                        title={t.note}
+                      >
+                        {SOURCE_LABEL[t.source]}
+                      </div>
+                    )}
                   </td>
                   <td>
                     <span className="flex items-center justify-end gap-1" style={{ color: t.side === 'buy' ? 'var(--up)' : 'var(--down)' }}>
@@ -333,9 +513,14 @@ export default function LedgerPage() {
                     {t.net === 'base' ? '—' : `${t.delta >= 0 ? '+' : '−'}¥${money(Math.abs(t.delta), 2)}`}
                   </td>
                   <td>
-                    <button className="btn btn-ghost h-5 px-1" onClick={() => deleteTrade(t.id)}>
-                      <X size={11} className="muted" />
-                    </button>
+                    <div className="flex items-center gap-0.5">
+                      <button className="btn btn-ghost h-5 px-1" onClick={() => openEdit(t)} title="修改成交价/份数/手续费/时间（自动记账误判可改）">
+                        <Pencil size={11} className="muted" />
+                      </button>
+                      <button className="btn btn-ghost h-5 px-1" onClick={() => deleteTrade(t.id)} title="删除这笔流水">
+                        <X size={11} className="muted" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -590,7 +775,7 @@ export default function LedgerPage() {
                   .filter((p) => !p.error)
                   .forEach((p) => {
                     const { raw, error, ...rest } = p
-                    addTrade(rest)
+                    addTrade({ ...rest, source: 'import' })
                   })
                 toast.show(`已导入 ${parsed.filter((p) => !p.error).length} 笔`)
                 setImportOpen(false)
@@ -666,6 +851,185 @@ export default function LedgerPage() {
             </table>
           </div>
         )}
+      </Modal>
+
+      {/* ===== 修改单笔流水（自动记账误判修正） ===== */}
+      <Modal
+        open={!!editing}
+        onClose={() => setEditing(null)}
+        title="修改单笔流水"
+        footer={
+          <>
+            <button className="btn" onClick={() => setEditing(null)}>
+              取消
+            </button>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                if (!editing) return
+                const t = new Date(editForm.time)
+                updateTrade(editing.id, {
+                  price: editForm.price,
+                  shares: Math.round(editForm.shares),
+                  fee: editForm.fee,
+                  time: isNaN(t.getTime()) ? editing.time : t.toISOString(),
+                  note: editForm.note,
+                })
+                setEditing(null)
+                toast.show('已保存修改，配对与池子已按新数据重算')
+              }}
+            >
+              保存修改
+            </button>
+          </>
+        }
+      >
+        {editing && (
+          <>
+            <div
+              className="rounded-[7px] p-2.5 mb-3 text-[11px] leading-relaxed"
+              style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+            >
+              <span className="mono">{editing.code}</span> {ETF_MAP[editing.code]?.shortName} ·{' '}
+              {NET_LABEL[editing.net]} · {editing.side === 'buy' ? '买入' : '卖出'}
+              {editing.source === 'auto' && (
+                <Badge color="var(--small)" bg="rgba(99,102,241,0.12)">
+                  自动同步 (5m K线)
+                </Badge>
+              )}
+              <div className="muted mt-1 text-[10.5px]">
+                若自动触发的价位/份数与券商实际成交有滑点差异，直接改这里；也可删除误判流水。
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <NumberField
+                label="成交价"
+                value={editForm.price}
+                step={0.001}
+                onChange={(v) => setEditForm({ ...editForm, price: v })}
+              />
+              <NumberField
+                label="份数"
+                value={editForm.shares}
+                step={100}
+                suffix="份"
+                onChange={(v) => setEditForm({ ...editForm, shares: v })}
+              />
+              <NumberField
+                label="手续费"
+                value={editForm.fee}
+                step={0.01}
+                prefix="¥"
+                onChange={(v) => setEditForm({ ...editForm, fee: v })}
+              />
+              <div>
+                <label className="label">成交时间</label>
+                <input
+                  type="datetime-local"
+                  className="input"
+                  value={editForm.time}
+                  onChange={(e) => setEditForm({ ...editForm, time: e.target.value })}
+                />
+              </div>
+              <div className="col-span-2">
+                <label className="label">备注</label>
+                <input
+                  className="input"
+                  value={editForm.note}
+                  onChange={(e) => setEditForm({ ...editForm, note: e.target.value })}
+                />
+              </div>
+            </div>
+          </>
+        )}
+      </Modal>
+
+      {/* ===== 校准持仓份数（按券商 App 实际持仓一键抹平差异） ===== */}
+      <Modal
+        open={calOpen}
+        onClose={() => setCalOpen(false)}
+        title="校准持仓份数"
+        width={560}
+        footer={
+          <>
+            <button className="btn" onClick={() => setCalOpen(false)}>
+              取消
+            </button>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                const targets: Record<string, number> = {}
+                for (const [c, v] of Object.entries(calTargets)) {
+                  const n = Number(v)
+                  if (Number.isFinite(n) && n >= 0) targets[c] = n
+                }
+                const count = calibratePositions(targets)
+                setCalOpen(false)
+                toast.show(
+                  count
+                    ? `已生成 ${count} 笔持仓校准流水（归属记为底仓，抹平与券商 App 的份数差异）`
+                    : '所有标的份数与账上一致，无需校准',
+                )
+              }}
+            >
+              一键校准
+            </button>
+          </>
+        }
+      >
+        <div
+          className="rounded-[7px] p-2.5 mb-3 text-[11px] muted leading-relaxed"
+          style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+        >
+          核对券商 App 当前持仓总份数（含底仓 + 网格），填到下面「券商实际份数」；差异部分会按现价生成一笔
+          <b style={{ color: 'var(--text)' }}>「持仓校准」</b>调整流水（多退少补，归属记到底仓），方便抹平滑点/漏记/手动做 T 的微小差异。
+        </div>
+        <table className="grid-table">
+          <thead>
+            <tr>
+              <th>标的</th>
+              <th>账上总份数</th>
+              <th>券商实际份数</th>
+              <th>将调整</th>
+            </tr>
+          </thead>
+          <tbody>
+            {portfolio.etfs.map((e) => {
+              const cur = openSharesMap[e.code] ?? 0
+              const target = Number(calTargets[e.code] ?? '')
+              const diff = Number.isFinite(target) ? Math.round(target) - cur : 0
+              return (
+                <tr key={e.code}>
+                  <td>
+                    <span className="mono">{e.code}</span>{' '}
+                    <span className="muted text-[11px]">{e.meta.shortName}</span>
+                  </td>
+                  <td className="num">{cur.toLocaleString()}</td>
+                  <td>
+                    <input
+                      type="number"
+                      className="input h-[24px] px-1 w-[110px] text-[11px] num text-right"
+                      step={100}
+                      min={0}
+                      value={calTargets[e.code] ?? ''}
+                      onChange={(ev) => setCalTargets({ ...calTargets, [e.code]: ev.target.value })}
+                    />
+                  </td>
+                  <td className="num" style={{ color: diff === 0 ? 'var(--muted)' : diff > 0 ? 'var(--up)' : 'var(--down)' }}>
+                    {diff === 0 ? '—' : `${diff > 0 ? '补买' : '减记'} ${Math.abs(diff).toLocaleString()} 份`}
+                  </td>
+                </tr>
+              )
+            })}
+            {!portfolio.etfs.length && (
+              <tr>
+                <td colSpan={4} className="text-center muted py-4">
+                  没有已启用的标的
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
       </Modal>
     </div>
   )

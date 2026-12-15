@@ -158,6 +158,9 @@ export interface Strategy {
   note?: string
 }
 
+/** 交易来源：manual 手工 / auto 5分钟K线自动同步 / import CSV / demo 演示 / calibrate 持仓校准 */
+export type TradeSource = 'manual' | 'auto' | 'import' | 'demo' | 'calibrate'
+
 /** 实盘交易（对应表 trade） */
 export interface Trade {
   id: string
@@ -171,6 +174,43 @@ export interface Trade {
   fee: number
   time: string
   note?: string
+  /** 来源标记（老存档无此字段按 manual 处理） */
+  source?: TradeSource
+}
+
+/** 5 分钟 K 线自动记账：单档持仓状态（已买入待卖出） */
+export interface AutoHeld {
+  levelId: string
+  /** 触发的买入流水 id（用户删除该流水后会被自动剔除） */
+  tradeId: string
+  buyPrice: number
+  shares: number
+  /** 买入占用（金额 + 手续费） */
+  buyCost: number
+  /** 买入所在 5m K 线时间戳（ms） */
+  ts: number
+}
+
+/** 单只 ETF 的自动同步状态 */
+export interface AutoCodeState {
+  /** 最后已处理的 5 分钟 K 线时间（ISO），下次只回放它之后的柱子 */
+  lastSyncedAt?: string
+  /** 上次尝试同步时间（ISO，仅用于 UI 展示） */
+  lastRunAt?: string
+  /** 已买入待卖出的档位：levelId → 状态 */
+  held?: Record<string, AutoHeld>
+  /** 最近一次同步结果 */
+  lastAdded?: number
+  lastError?: string
+}
+
+/** 5 分钟自动记账全局状态 */
+export interface AutoSyncState {
+  /** 每次打开实盘页自动同步 */
+  autoOnOpen: boolean
+  /** 策略启用时间（首次回放的起点） */
+  enabledAt?: string
+  codes: Record<string, AutoCodeState>
 }
 
 /** 配对结果（一买一卖 = 一个波段） */

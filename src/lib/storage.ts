@@ -1,4 +1,4 @@
-import type { DataPort, PoolSnapshot, Strategy, Trade } from '../types'
+import type { AutoSyncState, DataPort, PoolSnapshot, Strategy, Trade } from '../types'
 import { makePlan } from './engine'
 import { CLASSIC_TEMPLATE } from './demoData'
 import { allocatePlans } from './allocate'
@@ -6,6 +6,7 @@ import { allocatePlans } from './allocate'
 const K_STRATEGY = 'etf-grid-lab:strategy:v1'
 const K_TRADES = 'etf-grid-lab:trades:v1'
 const K_UI = 'etf-grid-lab:ui:v1'
+const K_AUTOSYNC = 'etf-grid-lab:autosync:v1'
 
 /* ============================== 默认策略 ============================== */
 export function createDefaultStrategy(): Strategy {
@@ -85,9 +86,31 @@ export const storage = {
       /* ignore */
     }
   },
+  loadAutoSync(): AutoSyncState {
+    try {
+      const raw = localStorage.getItem(K_AUTOSYNC)
+      if (!raw) return { autoOnOpen: false, codes: {} }
+      const parsed = JSON.parse(raw) as AutoSyncState
+      return {
+        autoOnOpen: Boolean(parsed?.autoOnOpen),
+        enabledAt: parsed?.enabledAt,
+        codes: parsed?.codes && typeof parsed.codes === 'object' ? parsed.codes : {},
+      }
+    } catch {
+      return { autoOnOpen: false, codes: {} }
+    }
+  },
+  saveAutoSync(s: AutoSyncState) {
+    try {
+      localStorage.setItem(K_AUTOSYNC, JSON.stringify(s))
+    } catch (e) {
+      console.warn('[storage] saveAutoSync failed', e)
+    }
+  },
   resetAll() {
     localStorage.removeItem(K_STRATEGY)
     localStorage.removeItem(K_TRADES)
+    localStorage.removeItem(K_AUTOSYNC)
   },
 }
 

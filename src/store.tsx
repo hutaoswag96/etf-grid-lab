@@ -1,6 +1,7 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AllocMode,
+  AutoSyncState,
   ColorScheme,
   EtfCategory,
   EtfMeta,
@@ -11,7 +12,7 @@ import type {
   Trade,
 } from './types'
 import { computeKpi, computePortfolio, makePlan, type PortfolioResult } from './lib/engine'
-import { computePool, matchTrades, type MatchResult } from './lib/trade'
+import { computePool, matchTrades, openPositionShares, type MatchResult } from './lib/trade'
 import { storage } from './lib/storage'
 import { computeBasePct, calcFee, round2 } from './lib/fee'
 import { allocatePlans, setPlanWeight } from './lib/allocate'
@@ -29,7 +30,8 @@ import {
   applySeries,
   klineOf,
 } from './lib/demoData'
-import { fetchEtfSeries } from './lib/marketData'
+import { fetchEtfSeries, fetchFiveMinBars, type FiveMinBar } from './lib/marketData'
+import { replayFiveMin, type CodeSyncStat } from './lib/autosync'
 import type { PoolSnapshot } from './types'
 
 export type PageKey = 'generator' | 'orders' | 'ledger' | 'chart'
@@ -83,10 +85,36 @@ interface Store {
   restorePlans: (plans: EtfPlan[], name: string) => void
   setUi: (patch: Partial<UiState>) => void
   addTrade: (t: Omit<Trade, 'id' | 'strategyId'>) => void
+  /** 修改单笔流水（修改自动记账误判的成交价/份数/手续费等） */
+  updateTrade: (
+    id: string,
+    patch: Partial<Pick<Trade, 'price' | 'shares' | 'fee' | 'time' | 'side' | 'net' | 'note'>>,
+  ) => void
   deleteTrade: (id: string) => void
   seedDemoTrades: () => void
   clearTrades: () => void
+  /** 5 分钟 K 线自动记账状态与最近一次同步报告 */
+  autoSync: AutoSyncState
+  autoSyncing: boolean
+  syncReport: SyncReport | null
+  /** 一键同步已启用标的的 5 分钟 K 线并自动记账（只回放上次同步之后的新柱子） */
+  syncFiveMin: () => Promise<SyncReport>
+  setAutoOnOpen: (v: boolean) => void
+  /** 确认启用：保存规则并把「策略启用时间」记入自动同步起点（不生成任何成交单） */
+  confirmEnable: () => void
+  /** 按券商 App 实际持仓份数一键校准（差异记为底仓调整流水） */
+  calibratePositions: (targets: Record<string, number>) => number
   resetAll: () => void
+}
+
+export interface SyncReport {
+  at: string
+  added: number
+  buys: number
+  sells: number
+  failed: number
+  message: string
+  stats: CodeSyncStat[]
 }
 
 const Ctx = createContext<Store | null>(null)
@@ -105,11 +133,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       activeCode: '513180',
     }),
   )
+  const [autoSync, setAutoSync] = useState<AutoSyncState>(() => storage.loadAutoSync())
+  const [autoSyncing, setAutoSyncing] = useState(false)
+  const [syncReport, setSyncReport] = useState<SyncReport | null>(null)
+  const autoSyncingRef = useRef(false)
 
   /* ------------------------------ 持久化 ------------------------------ */
   useEffect(() => storage.saveStrategy(strategy), [strategy])
   useEffect(() => storage.saveTrades(trades), [trades])
   useEffect(() => storage.saveUi(ui), [ui])
+  useEffect(() => storage.saveAutoSync(autoSync), [autoSync])
 
   /* ------------------------------ 主题 ------------------------------ */
   useEffect(() => {
@@ -382,9 +415,134 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [strategy.id],
   )
 
+  const updateTrade = useCallback<Store['updateTrade']>((id, patch) => {
+    setTrades((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)))
+  }, [])
+
   const deleteTrade = useCallback((id: string) => {
     setTrades((prev) => prev.filter((t) => t.id !== id))
   }, [])
+
+  /* ---------------------- 5 分钟 K 线自动记账 ---------------------- */
+  const syncFiveMin = useCallback(async (): Promise<SyncReport> => {
+    if (autoSyncingRef.current) {
+      return (
+        syncReport ?? {
+          at: new Date().toISOString(),
+          added: 0,
+          buys: 0,
+          sells: 0,
+          failed: 0,
+          message: '正在同步中…',
+          stats: [],
+        }
+      )
+    }
+    autoSyncingRef.current = true
+    setAutoSyncing(true)
+    try {
+      const codes = portfolio.etfs.map((e) => e.code)
+      const barsByCode: Record<string, FiveMinBar[] | undefined> = {}
+      const failedCodes: string[] = []
+      const results = await Promise.allSettled(
+        codes.map(async (code) => ({ code, bars: await fetchFiveMinBars(code) })),
+      )
+      results.forEach((r, i) => {
+        if (r.status === 'fulfilled') barsByCode[r.value.code] = r.value.bars
+        else failedCodes.push(codes[i])
+      })
+      const out = replayFiveMin({
+        strategy,
+        portfolio,
+        trades,
+        state: autoSync,
+        barsByCode,
+        failedCodes,
+      })
+      const fresh = out.trades.filter((t) => !trades.some((x) => x.id === t.id))
+      if (fresh.length) {
+        setTrades((prev) => {
+          const ids = new Set(prev.map((t) => t.id))
+          const add = fresh.filter((t) => !ids.has(t.id))
+          return add.length ? [...prev, ...add] : prev
+        })
+      }
+      setAutoSync(out.state)
+      const buys = out.stats.reduce((s, x) => s + x.buys, 0)
+      const sells = out.stats.reduce((s, x) => s + x.sells, 0)
+      const failed = out.stats.filter((x) => x.error).length
+      const added = fresh.length
+      const message =
+        failed > 0 && added === 0
+          ? `5分钟K线：${failed} 只获取失败，本次未产生新记录`
+          : `同步完成：新增自动记账 ${added} 笔（买 ${buys} · 卖 ${sells}）${failed ? `，${failed} 只获取失败` : ''}`
+      const report: SyncReport = {
+        at: new Date().toISOString(),
+        added,
+        buys,
+        sells,
+        failed,
+        message,
+        stats: out.stats,
+      }
+      setSyncReport(report)
+      return report
+    } catch (e: any) {
+      const report: SyncReport = {
+        at: new Date().toISOString(),
+        added: 0,
+        buys: 0,
+        sells: 0,
+        failed: 0,
+        message: `同步失败：${e?.message ?? e}`,
+        stats: [],
+      }
+      setSyncReport(report)
+      return report
+    } finally {
+      autoSyncingRef.current = false
+      setAutoSyncing(false)
+    }
+  }, [strategy, portfolio, trades, autoSync, syncReport])
+
+  const setAutoOnOpen = useCallback((v: boolean) => {
+    setAutoSync((s) => ({ ...s, autoOnOpen: v }))
+  }, [])
+
+  const confirmEnable = useCallback(() => {
+    const now = new Date().toISOString()
+    setStrategyRaw((s) => ({ ...s, updatedAt: now }))
+    setAutoSync((s) => (s.enabledAt ? s : { ...s, enabledAt: now }))
+  }, [])
+
+  const calibratePositions = useCallback(
+    (targets: Record<string, number>): number => {
+      const open = openPositionShares(matched)
+      let count = 0
+      for (const [code, targetRaw] of Object.entries(targets)) {
+        const meta = ETF_MAP[code]
+        if (!meta) continue
+        const cur = open[code] ?? 0
+        const target = Math.max(0, Math.round(targetRaw))
+        const diff = target - cur
+        if (!diff) continue
+        addTrade({
+          code,
+          net: 'base',
+          side: diff > 0 ? 'buy' : 'sell',
+          price: meta.refPrice,
+          shares: Math.abs(diff),
+          fee: 0,
+          time: new Date().toISOString(),
+          note: `持仓校准（按券商 App 实际 ${target.toLocaleString()} 份，账上 ${cur.toLocaleString()} 份，差异 ${diff > 0 ? '+' : ''}${diff.toLocaleString()} 份）`,
+          source: 'calibrate',
+        })
+        count++
+      }
+      return count
+    },
+    [addTrade, matched],
+  )
 
   /** 演示流水：按当前网格档位与预算生成，保证占用不超池、配对可复现 */
   /**
@@ -415,6 +573,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         fee: calcFee(amount, strategy.fee),
         time: new Date(`${date}T14:55:00`).toISOString(),
         note: '演示数据（取自近 15 个交易日真实行情）',
+        source: 'demo',
       })
     }
     const lot = (price: number, amount: number) =>
@@ -455,6 +614,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     storage.resetAll()
     setStrategyRaw(storage.loadStrategy())
     setTrades([])
+    setAutoSync({ autoOnOpen: false, codes: {} })
+    setSyncReport(null)
   }, [])
 
   const value: Store = {
@@ -483,9 +644,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     restorePlans,
     setUi,
     addTrade,
+    updateTrade,
     deleteTrade,
     seedDemoTrades,
     clearTrades,
+    autoSync,
+    autoSyncing,
+    syncReport,
+    syncFiveMin,
+    setAutoOnOpen,
+    confirmEnable,
+    calibratePositions,
     resetAll,
   }
 
