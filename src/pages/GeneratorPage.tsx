@@ -737,7 +737,7 @@ export default function GeneratorPage() {
               仅切换勾选经典 3 标的
             </div>
             <div className="text-[10.5px] muted mt-0.5 leading-relaxed">
-              恒生科技 / 上证红利 / 黄金 设为勾选，占比按「智能均衡」自动分配；你的自选标的留在列表里但
+              恒生科技 / 上证红利 / 黄金 设为勾选，占比按「智能优先（安全边际×震荡收益）」自动分配；你的自选标的留在列表里但
               <b>暂时取消勾选</b>，随时勾回即可，参数不会被改动。
             </div>
           </button>
@@ -751,7 +751,7 @@ export default function GeneratorPage() {
               追加模板标的到当前组合
             </div>
             <div className="text-[10.5px] muted mt-0.5 leading-relaxed">
-              现有标的全部保留，只把组合里缺少的模板标的补进来，占比按「智能均衡」重新算。
+              现有标的全部保留，只把组合里缺少的模板标的补进来，占比按「智能优先」重新算。
             </div>
           </button>
         </div>
@@ -889,9 +889,8 @@ export default function GeneratorPage() {
           <Segmented
             value={(allocMode === 'custom' ? '' : allocMode) as any}
             options={[
-              { value: 'balanced', label: '✨ 智能均衡（推荐）', color: 'var(--base)' },
-              { value: 'value', label: '低估优先', color: 'var(--base)' },
-              { value: 'equal', label: '平均分配', color: 'var(--base)' },
+              { value: 'balanced', label: '✨ 智能优先（推荐）', color: 'var(--base)' },
+              { value: 'equal', label: '⚖️ 平均分配', color: 'var(--base)' },
             ]}
             onChange={(v) => allocate(v as AllocMode)}
           />
@@ -906,13 +905,11 @@ export default function GeneratorPage() {
             </>
           )}
           <span className="text-[10.5px] muted ml-auto">
-            {allocMode === 'balanced'
-              ? '波动小、估值低、与组合低相关的自动多分，让每只每天的风险贡献差不多'
-              : allocMode === 'value'
-                ? '历史分位越低的标的自动分得越多'
-                : allocMode === 'equal'
-                  ? '每只 ETF 平分，各占 1/N'
-                  : '拖动任意一只的滑块改比例，其余标的自动分摊剩下的，总和恒为 100%'}
+            {allocMode === 'equal'
+              ? '每只 ETF 平分，各占 1/N'
+              : allocMode === 'custom'
+                ? '拖动任意一只的滑块改比例，其余标的自动分摊剩下的，总和恒为 100%'
+                : '安全边际 × 震荡收益：低估高弹多分，分位>70% 强制降权；红利/黄金等低相关稳压合计≥20%，单只≤40%，合计 100%'}
           </span>
         </div>
 
@@ -1104,7 +1101,7 @@ export default function GeneratorPage() {
                   <Grid2x2 size={12} style={{ color: 'var(--base)' }} /> 相关系数矩阵（N×N）
                 </span>
                 <span className="text-[10.5px] muted">
-                  越接近 1 越同涨同跌；越接近 0 或为负数越互补。智能均衡分配已把「低相关加分」计入权重。
+                  越接近 1 越同涨同跌；越接近 0 或为负数越互补。「智能优先」分配已把低相关分散加权与稳压保底计入权重。
                 </span>
               </div>
               <CorrHeat />

@@ -13,7 +13,7 @@ export type NetKind = 'base' | 'small' | 'large'
 export type Side = 'buy' | 'sell'
 export type ColorScheme = 'cn' | 'us'
 export type Theme = 'light' | 'dark'
-/** 组合资金分配模式：balanced=智能均衡（波动率反比×低估加权），value=低估优先，equal=平均，custom=手动 */
+/** 组合资金分配模式：balanced=智能优先（安全边际×震荡收益，默认），equal=平均分配，custom=手动；value 已合并进 balanced */
 export type AllocMode = 'balanced' | 'value' | 'equal' | 'custom'
 
 /** 资产类别：决定默认波动率与相关性兜底规则 */

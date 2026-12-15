@@ -36,9 +36,12 @@ export const storage = {
       if (!raw) return createDefaultStrategy()
       const parsed = JSON.parse(raw) as Strategy
       if (!parsed.plans?.length) return createDefaultStrategy()
-      // 老存档没有 allocMode：默认按「智能均衡」重排一次，保证占比之和严格 100%
-      if (!parsed.allocMode) {
+      // 老存档：没有 allocMode 或为已下线的 value（低估优先）→ 迁移为默认「智能优先」
+      if (!parsed.allocMode || (parsed.allocMode as string) === 'value') {
         parsed.allocMode = 'balanced'
+      }
+      // 默认「智能优先（安全边际×震荡收益）」为纯算法推导：加载时按定稿公式重排，旧权重自动升级
+      if (parsed.allocMode === 'balanced') {
         parsed.plans = allocatePlans(parsed.plans, 'balanced')
       }
       return parsed

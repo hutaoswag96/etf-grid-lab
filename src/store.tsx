@@ -183,11 +183,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const allocate = useCallback((mode: AllocMode) => {
+    // value（低估优先）已合并进默认「智能优先」，防止外部旧调用再写回已下线模式
+    const m: AllocMode = (mode as string) === 'value' ? 'balanced' : mode
     setStrategyRaw((s) => ({
       ...s,
-      allocMode: mode,
+      allocMode: m,
       updatedAt: new Date().toISOString(),
-      plans: mode === 'custom' ? s.plans : allocatePlans(s.plans, mode),
+      plans: m === 'custom' ? s.plans : allocatePlans(s.plans, m as Exclude<AllocMode, 'custom'>),
     }))
   }, [])
 
@@ -382,7 +384,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           ...s,
           name: mode === 'append' ? `${baseName} · 已追加经典模板` : '低相关互补经典组合',
           updatedAt: new Date().toISOString(),
-          // 模板套用后按「智能均衡」自动分配占比（与傻瓜模式的默认逻辑一致）
+          // 模板套用后按「智能优先」自动分配占比（与傻瓜模式的默认逻辑一致）
           allocMode: 'balanced',
           plans: allocatePlans(next, 'balanced'),
         }
