@@ -6,6 +6,7 @@ import type {
   EtfCategory,
   EtfMeta,
   EtfPlan,
+  LiveStrategy,
   RiskMode,
   Strategy,
   Theme,
@@ -57,6 +58,8 @@ interface Store {
   strategy: Strategy
   trades: Trade[]
   portfolio: PortfolioResult
+  /** 实盘实际运行组合（应用 plan.live 微调；供实盘记录本/网格清单/K线复盘/5m自动记账使用） */
+  livePortfolio: PortfolioResult
   matched: MatchResult
   pool: PoolSnapshot
   kpi: ReturnType<typeof computeKpi>
@@ -102,6 +105,12 @@ interface Store {
   setAutoOnOpen: (v: boolean) => void
   /** 确认启用：保存规则并把「策略启用时间」记入自动同步起点（不生成任何成交单） */
   confirmEnable: () => void
+  /** 实盘微调策略（基准价/小网/大网/拐点补偿）：只改后续触发线，不删除也不重算历史流水 */
+  setLiveStrategy: (code: string, live: LiveStrategy, summary: string) => void
+  /** 记底仓时顺手把实际成交价同步为网格起始基准价 */
+  syncLiveBasePrice: (code: string, price: number, summary?: string) => void
+  /** 恢复为最初推荐值：清空实盘微调并回到智能推荐参数（历史流水保持不变） */
+  restoreLiveStrategy: (code: string) => void
   /** 按券商 App 实际持仓份数一键校准（差异记为底仓调整流水） */
   calibratePositions: (targets: Record<string, number>) => number
   resetAll: () => void
@@ -154,7 +163,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   /* ------------------------------ 派生计算 ------------------------------ */
   // metaTick 参与依赖：自定义标的现价/分位/类别变更后需要重算底仓与网格
+  // portfolio = 策略生成器的推荐视图（不套实盘微调）；livePortfolio = 实盘实际运行策略（带基准价/大小网/拐点补偿微调）
   const portfolio = useMemo(() => computePortfolio(strategy), [strategy, metaTick])
+  const livePortfolio = useMemo(() => computePortfolio(strategy, true), [strategy, metaTick])
   const cashByCode = useMemo(
     () => Object.fromEntries(portfolio.etfs.map((e) => [e.code, e.cashAmount])),
     [portfolio],
@@ -443,7 +454,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     autoSyncingRef.current = true
     setAutoSyncing(true)
     try {
-      const codes = portfolio.etfs.map((e) => e.code)
+      const codes = livePortfolio.etfs.map((e) => e.code)
       const barsByCode: Record<string, FiveMinBar[] | undefined> = {}
       const failedCodes: string[] = []
       const results = await Promise.allSettled(
@@ -455,7 +466,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       })
       const out = replayFiveMin({
         strategy,
-        portfolio,
+        portfolio: livePortfolio,
         trades,
         state: autoSync,
         barsByCode,
@@ -505,7 +516,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       autoSyncingRef.current = false
       setAutoSyncing(false)
     }
-  }, [strategy, portfolio, trades, autoSync, syncReport])
+  }, [strategy, livePortfolio, trades, autoSync, syncReport])
 
   const setAutoOnOpen = useCallback((v: boolean) => {
     setAutoSync((s) => ({ ...s, autoOnOpen: v }))
@@ -513,8 +524,90 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const confirmEnable = useCallback(() => {
     const now = new Date().toISOString()
-    setStrategyRaw((s) => ({ ...s, updatedAt: now }))
+    setStrategyRaw((s) => ({
+      ...s,
+      updatedAt: now,
+      // 启用时锁定各标的的起始参考价（已有 startPrice 的不覆盖，保留最早启用时的锚点）
+      plans: s.plans.map((p) =>
+        p.enabled && !(p.startPrice && p.startPrice > 0)
+          ? { ...p, startPrice: ETF_MAP[p.code]?.refPrice ?? undefined }
+          : p,
+      ),
+    }))
     setAutoSync((s) => (s.enabledAt ? s : { ...s, enabledAt: now }))
+  }, [])
+
+  /** 实盘微调策略：只写 plan.live / liveLog，不动 trades / autoSync */
+  const setLiveStrategy = useCallback((code: string, live: LiveStrategy, summary: string) => {
+    const now = new Date().toISOString()
+    setStrategyRaw((s) => ({
+      ...s,
+      updatedAt: now,
+      plans: s.plans.map((p) =>
+        p.code === code
+          ? {
+              ...p,
+              live: { ...live, updatedAt: now },
+              liveLog: [...(p.liveLog ?? []), { at: now, kind: 'manual' as const, text: summary }].slice(-40),
+            }
+          : p,
+      ),
+    }))
+  }, [])
+
+  const syncLiveBasePrice = useCallback((code: string, price: number, summary?: string) => {
+    if (!(price > 0)) return
+    const now = new Date().toISOString()
+    setStrategyRaw((s) => {
+      const target = s.plans.find((p) => p.code === code)
+      if (!target) return s
+      const prev = target.live?.basePrice ?? target.startPrice ?? ETF_MAP[code]?.refPrice ?? price
+      return {
+        ...s,
+        updatedAt: now,
+        plans: s.plans.map((p) =>
+          p.code === code
+            ? {
+                ...p,
+                live: { ...(p.live ?? {}), basePrice: Number(price.toFixed(4)), updatedAt: now },
+                liveLog: [
+                  ...(p.liveLog ?? []),
+                  {
+                    at: now,
+                    kind: 'base-sync' as const,
+                    text:
+                      summary ??
+                      `记底仓按实际成交价同步基准价 ${prev.toFixed(3)} → ${price.toFixed(3)}`,
+                  },
+                ].slice(-40),
+              }
+            : p,
+        ),
+      }
+    })
+  }, [])
+
+  const restoreLiveStrategy = useCallback((code: string) => {
+    const now = new Date().toISOString()
+    setStrategyRaw((s) => ({
+      ...s,
+      updatedAt: now,
+      plans: s.plans.map((p) =>
+        p.code === code
+          ? {
+              ...p,
+              live: undefined,
+              smallAuto: true,
+              largeAuto: true,
+              basePctAuto: true,
+              liveLog: [
+                ...(p.liveLog ?? []),
+                { at: now, kind: 'restore' as const, text: '恢复为最初推荐值（清除实盘微调；历史流水不变）' },
+              ].slice(-40),
+            }
+          : p,
+      ),
+    }))
   }, [])
 
   const calibratePositions = useCallback(
@@ -624,6 +717,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     strategy,
     trades,
     portfolio,
+    livePortfolio,
     matched,
     pool,
     kpi,
@@ -656,6 +750,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     syncFiveMin,
     setAutoOnOpen,
     confirmEnable,
+    setLiveStrategy,
+    syncLiveBasePrice,
+    restoreLiveStrategy,
     calibratePositions,
     resetAll,
   }

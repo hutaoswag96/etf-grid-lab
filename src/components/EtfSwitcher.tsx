@@ -2,11 +2,10 @@ import { useStore } from '../store'
 
 /**
  * 吸顶 ETF 快捷切换栏（方案 A）
- * 钉在页面顶部：策略生成器 / 网格清单 / K 线复盘 都能一键原地切换标的，不用滚回顶部。
+ * 钉在页面顶部：策略生成器 / 网格清单 / 实盘记录本 / K 线复盘 都能一键原地切换标的（实盘页策略卡随 activeCode 联动）。
  */
 export function EtfSwitcher() {
   const { portfolio, ui, setUi } = useStore()
-  if (ui.page === 'ledger') return null
   if (!portfolio.etfs.length) return null
 
   return (

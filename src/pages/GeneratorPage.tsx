@@ -464,6 +464,7 @@ export default function GeneratorPage() {
           budget,
           strategy.fee,
           'conservative',
+          false,
         )
       : null
 
@@ -481,6 +482,7 @@ export default function GeneratorPage() {
           budget,
           strategy.fee,
           'aggressive',
+          false,
         )
       : null
 
@@ -1230,6 +1232,22 @@ export default function GeneratorPage() {
             </button>
           </div>
         </div>
+
+        {activePlan?.live && (
+          <div
+            className="rounded-[8px] px-2.5 py-2 mb-3 text-[10.5px] flex items-center gap-2 flex-wrap"
+            style={{ background: 'var(--large-bg)', border: '1px solid rgba(245,158,11,0.38)' }}
+          >
+            <Info size={12} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+            <span>
+              该标的已在「实盘记录本」微调实际运行策略（基准价/大小网/拐点补偿）：本页下方仍是
+              <b>智能推荐参数</b>，实际执行触发价与条件单请以「网格清单」为准。
+            </span>
+            <button className="btn h-6 ml-auto" onClick={() => setUi({ page: 'orders' })}>
+              去网格清单看实盘参数
+            </button>
+          </div>
+        )}
 
         {/* 第 1 步：建底仓 */}
         <div

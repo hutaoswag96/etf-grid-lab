@@ -6,15 +6,18 @@ import {
   BookOpen,
   Database,
   FileUp,
+  History,
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
   Trash2,
   Wallet,
   X,
 } from 'lucide-react'
 import { useStore } from '../store'
-import type { NetKind, Side, Trade } from '../types'
+import type { LiveStrategy, NetKind, Side, Trade } from '../types'
 import { Card, SectionHeader, Segmented, Select, NumberField, Modal, Toggle, useToast, Badge } from '../components/ui'
 import { PoolStrip } from '../components/TopBar'
 import { ETF_MAP } from '../lib/demoData'
@@ -84,6 +87,24 @@ function parseBrokerCsv(text: string): ParsedRow[] {
   })
 }
 
+interface LiveDraft {
+  basePrice: number
+  smallStepPct: number
+  smallCount: number
+  smallShares: number
+  largeUnit: 'pct' | 'abs'
+  largeStepPct: number
+  largeDiff: number
+  largeCount: number
+  largeShares: number
+  turnCompOn: boolean
+  turnCompPct: number
+}
+
+const num = (v: number) => v.toLocaleString('zh-CN')
+const round2h = (v: number) => Math.round(v * 100) / 100
+const round3h = (v: number) => Math.round(v * 1000) / 1000
+
 const toLocalInput = (iso: string) => {
   const d = new Date(iso)
   if (isNaN(d.getTime())) return ''
@@ -95,7 +116,7 @@ export default function LedgerPage() {
     strategy,
     trades,
     matched,
-    portfolio,
+    livePortfolio,
     pool,
     kpi,
     addTrade,
@@ -109,6 +130,10 @@ export default function LedgerPage() {
     syncFiveMin,
     setAutoOnOpen,
     calibratePositions,
+    ui,
+    setLiveStrategy,
+    syncLiveBasePrice,
+    restoreLiveStrategy,
   } = useStore()
   const toast = useToast()
   const [open, setOpen] = useState(false)
@@ -125,6 +150,22 @@ export default function LedgerPage() {
     time: '',
     note: '',
   })
+  const [liveOpen, setLiveOpen] = useState(false)
+  const [liveDraft, setLiveDraft] = useState<LiveDraft>({
+    basePrice: 1,
+    smallStepPct: 2,
+    smallCount: 8,
+    smallShares: 1000,
+    largeUnit: 'pct',
+    largeStepPct: 5,
+    largeDiff: 0.02,
+    largeCount: 5,
+    largeShares: 2000,
+    turnCompOn: false,
+    turnCompPct: 0.3,
+  })
+  const [logCode, setLogCode] = useState<string | null>(null)
+  const [syncBasePrice, setSyncBasePrice] = useState(true)
 
   const codes = strategy.plans.map((p) => p.code)
   const [form, setForm] = useState<{
@@ -180,7 +221,7 @@ export default function LedgerPage() {
         const grid = { shares: sm.shares + lg.shares, cost: round2(sm.cost + lg.cost) }
         const px = meta?.refPrice ?? 0
         const mv = round2((base.shares + grid.shares) * px)
-        const target = portfolio.etfs.find((e) => e.code === p.code)?.baseShares ?? 0
+        const target = livePortfolio.etfs.find((e) => e.code === p.code)?.baseShares ?? 0
         return {
           code: p.code,
           name: meta?.shortName ?? p.code,
@@ -193,10 +234,110 @@ export default function LedgerPage() {
           ready: target > 0 ? Math.min(1, base.shares / target) : 0,
         }
       })
-  }, [strategy.plans, matched.openLots, portfolio])
+  }, [strategy.plans, matched.openLots, livePortfolio])
 
   /* ---------- 5 分钟自动记账：打开页面自动同步一次 ---------- */
   const openSharesMap = useMemo(() => openPositionShares(matched), [matched])
+
+  /* ---------- 当前运行中实盘策略（按吸顶切换栏的 activeCode 联动） ---------- */
+  const active = livePortfolio.etfs.find((e) => e.code === ui.activeCode) || livePortfolio.etfs[0]
+  const activePlan = active ? strategy.plans.find((p) => p.code === active.code) : undefined
+  const activePos = active ? positions.find((p) => p.code === active.code) : undefined
+  const activeBaseAvg =
+    activePos && activePos.base.shares > 0 ? round3h(activePos.base.cost / activePos.base.shares) : 0
+  const activeBaseRecorded = activePos?.base.shares ?? 0
+  const liveLogs = activePlan?.liveLog ?? []
+  const logPlan = logCode ? strategy.plans.find((p) => p.code === logCode) : undefined
+
+  /** 某组成交价区间：下限=最深买入档；上限=max(基准价×1.25, 最高高抛卖出档) */
+  const compRange = (comp: NonNullable<typeof active>, net: 'small' | 'large') => {
+    const down = (net === 'small' ? comp.smallGrids : comp.largeGrids).filter((g) => g.shares > 0)
+    const ups = (net === 'small' ? comp.smallUpGrids : comp.largeUpGrids).filter((g) => g.shares > 0)
+    const low = down.length ? Math.min(...down.map((g) => g.buyPrice)) : comp.basePrice
+    const upHigh = ups.length ? Math.max(...ups.map((g) => g.sellPrice)) : 0
+    const high = Math.max(Number((comp.basePrice * 1.25).toFixed(3)), upHigh)
+    return { low, high, upCount: ups.length }
+  }
+  const activeSmallRange = active ? compRange(active, 'small') : null
+  const activeLargeRange = active ? compRange(active, 'large') : null
+
+  const setDraftBase = (v: number) => {
+    setLiveDraft((d) => {
+      const base = Math.max(0.001, Number.isFinite(v) ? v : d.basePrice)
+      if (d.largeUnit === 'pct') {
+        return { ...d, basePrice: base, largeDiff: round3h((base * d.largeStepPct) / 100) }
+      }
+      return { ...d, basePrice: base, largeStepPct: round2h((d.largeDiff / base) * 100) }
+    })
+  }
+
+  const openLiveEdit = () => {
+    if (!active || !activePlan) return
+    const live = activePlan.live
+    const usingAbs = live?.largeDiff != null && live.largeDiff > 0
+    const base = active.basePrice
+    const pct = round2h(active.largeStep * 100)
+    setLiveDraft({
+      basePrice: base,
+      smallStepPct: round2h(active.smallStep * 100),
+      smallCount: active.smallCount,
+      smallShares: active.smallShares,
+      largeUnit: usingAbs ? 'abs' : 'pct',
+      largeStepPct: pct,
+      largeDiff: round3h(usingAbs ? (live?.largeDiff ?? 0) : base * active.largeStep),
+      largeCount: active.largeCount,
+      largeShares: active.largeShares,
+      turnCompOn: !!live?.turnCompOn,
+      turnCompPct: round2h((live?.turnComp ?? 0.003) * 100),
+    })
+    setLiveOpen(true)
+  }
+
+  const saveLiveEdit = () => {
+    if (!active || !activePlan) return
+    const basePrice = Math.max(0.001, liveDraft.basePrice || active.basePrice)
+    const smallStep = Math.min(0.15, Math.max(0.0005, liveDraft.smallStepPct / 100))
+    const smallCount = Math.min(20, Math.max(1, Math.round(liveDraft.smallCount)))
+    const smallShares = Math.max(100, Math.round(liveDraft.smallShares / 100) * 100)
+    const largeStep =
+      liveDraft.largeUnit === 'abs'
+        ? Math.min(0.5, Math.max(0.0005, liveDraft.largeDiff / basePrice))
+        : Math.min(0.5, Math.max(0.0005, liveDraft.largeStepPct / 100))
+    const largeDiffAbs =
+      liveDraft.largeUnit === 'abs' ? Math.max(0.001, round3h(liveDraft.largeDiff)) : undefined
+    const largeCount = Math.min(20, Math.max(1, Math.round(liveDraft.largeCount)))
+    const largeShares = Math.max(100, Math.round(liveDraft.largeShares / 100) * 100)
+    const turnComp = Math.min(0.05, Math.max(0.0001, (liveDraft.turnCompPct || 0.3) / 100))
+    const live: LiveStrategy = {
+      basePrice: Number(basePrice.toFixed(4)),
+      smallStep: Number(smallStep.toFixed(4)),
+      smallCount,
+      smallShares,
+      largeStep: Number(largeStep.toFixed(4)),
+      largeDiff: largeDiffAbs,
+      largeCount,
+      largeShares,
+      turnCompOn: liveDraft.turnCompOn,
+      turnComp: Number(turnComp.toFixed(4)),
+    }
+    const summary =
+      `实盘微调：基准价 ${basePrice.toFixed(3)}；` +
+      `小网 ${(smallStep * 100).toFixed(2)}%×${smallCount}格/${smallShares.toLocaleString()}份；` +
+      `大网 ${(largeStep * 100).toFixed(2)}%（约${(largeStep * basePrice).toFixed(3)}元）×${largeCount}格/${largeShares.toLocaleString()}份；` +
+      `拐点补偿${liveDraft.turnCompOn ? ` ${(turnComp * 100).toFixed(2)}%` : '关'}（历史流水不变）`
+    setLiveStrategy(active.code, live, summary)
+    setLiveOpen(false)
+    toast.show('已保存实盘微调：历史流水未改动，网格清单/条件单/K线/5m自动记账的后续触发线已同步')
+  }
+
+  const formBasePrice = livePortfolio.etfs.find((e) => e.code === form.code)?.basePrice ?? ETF_MAP[form.code]?.refPrice ?? 0
+  const basePriceMismatch = Math.abs((form.price || 0) - formBasePrice) > 1e-4
+  const formPlan = strategy.plans.find((p) => p.code === form.code)
+  const formBaseAvg = (() => {
+    const p = positions.find((x) => x.code === form.code)
+    return p && p.base.shares > 0 ? round3h(p.base.cost / p.base.shares) : 0
+  })()
+
   const autoRan = useRef(false)
   useEffect(() => {
     if (!autoSync.autoOnOpen || autoRan.current) return
@@ -212,7 +353,7 @@ export default function LedgerPage() {
 
   const openCalibrate = () => {
     const init: Record<string, string> = {}
-    for (const e of portfolio.etfs) init[e.code] = String(openSharesMap[e.code] ?? 0)
+    for (const e of livePortfolio.etfs) init[e.code] = String(openSharesMap[e.code] ?? 0)
     setCalTargets(init)
     setCalOpen(true)
   }
@@ -233,6 +374,148 @@ export default function LedgerPage() {
       {toast.node}
 
       <PoolStrip />
+
+      {/* ====================== 当前运行中实盘策略 ====================== */}
+      <Card>
+        <SectionHeader
+          title="当前运行中实盘策略"
+          sub="当前标的实际生效的网格起点与大小网参数；微调只改之后触发的网格，不重算历史流水"
+          icon={<SlidersHorizontal size={14} />}
+          right={
+            <>
+              {(activePlan?.liveLog?.length ?? 0) > 0 && (
+                <button className="btn btn-ghost h-7" onClick={() => active && setLogCode(active.code)}>
+                  <History size={12} /> 查看微调记录 / 恢复为最初推荐值
+                </button>
+              )}
+              <button
+                className="btn btn-primary h-7"
+                disabled={!active || !activePlan}
+                onClick={openLiveEdit}
+              >
+                <Pencil size={12} /> ✏️ 微调实盘策略
+              </button>
+            </>
+          }
+        />
+        {active && activePlan ? (
+          <>
+            <div className="flex items-center gap-1.5 flex-wrap mb-2.5">
+              <Badge color="var(--base)" bg="var(--base-bg)">
+                {active.code} {active.meta.shortName}
+              </Badge>
+              {activePlan.live ? (
+                <Badge color="var(--warn)" bg="var(--large-bg)">
+                  已按实盘微调
+                </Badge>
+              ) : (
+                <Badge color="var(--muted)">智能推荐参数</Badge>
+              )}
+              {active.turnComp > 0 && (
+                <Badge color="var(--small)" bg="var(--small-bg)">
+                  拐点补偿 {(active.turnComp * 100).toFixed(2)}% 已生效
+                </Badge>
+              )}
+              <span className="text-[10.5px] muted">点上方吸顶「切换标的」可看其它 ETF 的运行中策略</span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2.5">
+              <div
+                className="rounded-[9px] px-3 py-2.5"
+                style={{ background: 'var(--bg)', border: '1.5px solid var(--base)' }}
+              >
+                <div className="text-[10.5px] muted">网格起始基准价</div>
+                <div className="text-[20px] font-bold num leading-tight mt-0.5" style={{ color: 'var(--base)' }}>
+                  {active.basePrice.toFixed(3)}{' '}
+                  <span className="text-[11px] muted font-medium">元</span>
+                </div>
+                <div className="text-[10.5px] muted mt-1 leading-relaxed num">
+                  {active.basePriceAdjusted
+                    ? '已按实盘微调'
+                    : activePlan.startPrice
+                      ? '启用时锁定'
+                      : '按当前参考价'}
+                  {' · '}现价 {active.meta.refPrice.toFixed(3)}
+                </div>
+              </div>
+
+              <div
+                className="rounded-[9px] px-3 py-2.5"
+                style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+              >
+                <div className="text-[10.5px] muted">实际底仓</div>
+                <div className="text-[16px] font-bold num leading-tight mt-0.5">
+                  目标 {num(active.baseShares)} 份
+                </div>
+                <div className="text-[10.5px] muted mt-1 leading-relaxed num">
+                  已录入底仓 {num(activeBaseRecorded)} 份 · 成交均价{' '}
+                  {activeBaseAvg > 0 ? activeBaseAvg.toFixed(3) : '—'}
+                  <br />
+                  底仓额度 ¥{money(active.baseAmount, 0)} · 占该标的 {pct(active.basePct, 1)}
+                </div>
+              </div>
+
+              <div
+                className="rounded-[9px] px-3 py-2.5"
+                style={{ background: 'var(--bg)', border: '1px solid rgba(99,102,241,0.45)' }}
+              >
+                <div className="text-[10.5px] muted">小网规则（等比）</div>
+                <div className="text-[15px] font-bold num leading-tight mt-0.5" style={{ color: 'var(--small)' }}>
+                  {pct(active.smallStep, 2)} × {active.smallCount} 格
+                </div>
+                <div className="text-[10.5px] muted mt-1 leading-relaxed num">
+                  每笔固定 <b style={{ color: 'var(--text)' }}>{num(active.smallShares)} 份</b>
+                  <br />
+                  区间 {activeSmallRange ? `${activeSmallRange.low.toFixed(3)} ~ ${activeSmallRange.high.toFixed(3)}` : '—'}
+                  {active.turnComp > 0 ? '（补偿后）' : ''}
+                </div>
+              </div>
+
+              <div
+                className="rounded-[9px] px-3 py-2.5"
+                style={{ background: 'var(--bg)', border: '1px solid rgba(245,158,11,0.45)' }}
+              >
+                <div className="text-[10.5px] muted">大网规则（等差）</div>
+                <div className="text-[15px] font-bold num leading-tight mt-0.5" style={{ color: 'var(--large)' }}>
+                  {pct(active.largeStep, 2)}（{ (active.largeStep * active.basePrice).toFixed(3) } 元）× {active.largeCount} 格
+                </div>
+                <div className="text-[10.5px] muted mt-1 leading-relaxed num">
+                  每笔固定 <b style={{ color: 'var(--text)' }}>{num(active.largeShares)} 份</b>
+                  <br />
+                  区间 {activeLargeRange ? `${activeLargeRange.low.toFixed(3)} ~ ${activeLargeRange.high.toFixed(3)}` : '—'}
+                  {active.turnComp > 0 ? '（补偿后）' : ''}
+                </div>
+              </div>
+            </div>
+
+            {active.turnComp > 0 && (
+              <div
+                className="mt-2.5 rounded-[7px] px-2.5 py-2 text-[10.5px] leading-relaxed"
+                style={{ background: 'var(--large-bg)', border: '1px solid rgba(245,158,11,0.35)' }}
+              >
+                <b>拐点补偿 {(active.turnComp * 100).toFixed(2)}%</b>：真实买入触发线 = 理论买入价 × (1 −{' '}
+                {(active.turnComp * 100).toFixed(2)}%)，真实卖出触发线 = 理论卖出价 × (1 +{' '}
+                {(active.turnComp * 100).toFixed(2)}%)。上方区间、网格清单、条件单参数卡、K 线复盘水平线与 5m
+                自动记账均已按补偿后的真实触发线联动。
+              </div>
+            )}
+
+            {(activePlan.liveLog?.length ?? 0) > 0 && (
+              <div className="mt-2 text-[10px] muted">
+                最近微调：{activePlan.liveLog![activePlan.liveLog!.length - 1].text} ·{' '}
+                <button
+                  className="underline decoration-dotted"
+                  style={{ color: 'var(--base)' }}
+                  onClick={() => setLogCode(active.code)}
+                >
+                  查看微调记录 / 恢复为最初推荐值
+                </button>
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="text-[11.5px] muted py-2">还没有启用的标的，请先在策略生成器确认启用。</div>
+        )}
+      </Card>
 
       {/* ====================== 5 分钟 K 线自动记账 ====================== */}
       <Card>
@@ -277,7 +560,7 @@ export default function LedgerPage() {
         </div>
 
         <div className="mt-2.5 flex items-center gap-x-2 gap-y-1.5 flex-wrap text-[10.5px] num">
-          {portfolio.etfs.map((e) => {
+          {livePortfolio.etfs.map((e) => {
             const st = autoSync.codes[e.code]
             return (
               <span
@@ -306,7 +589,7 @@ export default function LedgerPage() {
               </span>
             )
           })}
-          {!portfolio.etfs.length && <span className="muted">没有已启用的标的</span>}
+          {!livePortfolio.etfs.length && <span className="muted">没有已启用的标的</span>}
         </div>
 
         {syncReport && (
@@ -452,7 +735,13 @@ export default function LedgerPage() {
               <button className="btn h-7 btn-danger" onClick={() => clearTrades()}>
                 <Trash2 size={12} /> 清空
               </button>
-              <button className="btn btn-primary h-7" onClick={() => setOpen(true)}>
+              <button
+                className="btn btn-primary h-7"
+                onClick={() => {
+                  setSyncBasePrice(true)
+                  setOpen(true)
+                }}
+              >
                 <Plus size={12} /> 记一笔
               </button>
             </>
@@ -607,7 +896,7 @@ export default function LedgerPage() {
           <Card>
             <SectionHeader title="已实现利润（按标的）" sub="卖出回流后计入共用池可用额度" icon={<Wallet size={14} />} />
             <div className="space-y-2">
-              {portfolio.etfs.map((e) => {
+              {livePortfolio.etfs.map((e) => {
                 const v = realized[e.code] || 0
                 const max = Math.max(1, ...Object.values(realized).map(Math.abs))
                 return (
@@ -674,6 +963,15 @@ export default function LedgerPage() {
               className="btn btn-primary"
               onClick={() => {
                 if (!form.code || !form.price || !form.shares) return
+                const curBase =
+                  livePortfolio.etfs.find((e) => e.code === form.code)?.basePrice ??
+                  ETF_MAP[form.code]?.refPrice ??
+                  0
+                const doSync =
+                  form.net === 'base' &&
+                  form.side === 'buy' &&
+                  syncBasePrice &&
+                  Math.abs(form.price - curBase) > 1e-4
                 addTrade({
                   code: form.code,
                   net: form.net,
@@ -683,8 +981,13 @@ export default function LedgerPage() {
                   fee: form.fee,
                   time: new Date(form.time).toISOString(),
                 })
+                if (doSync) syncLiveBasePrice(form.code, form.price)
                 setOpen(false)
-                toast.show('已记账')
+                toast.show(
+                  doSync
+                    ? `已记账，并同步网格基准价 ${curBase.toFixed(3)} → ${form.price.toFixed(3)}（历史流水不变）`
+                    : '已记账',
+                )
               }}
             >
               <Plus size={12} /> 保存
@@ -754,6 +1057,57 @@ export default function LedgerPage() {
             </div>
           </div>
         </div>
+
+        {form.net === 'base' && form.side === 'buy' && basePriceMismatch && (
+          <div
+            className="mt-3 rounded-[8px] p-2.5"
+            style={{ background: 'var(--base-bg)', border: '1px solid rgba(37,99,235,0.38)' }}
+          >
+            <label className="flex items-start gap-2 cursor-pointer text-[11.5px] leading-relaxed">
+              <input
+                type="checkbox"
+                checked={syncBasePrice}
+                onChange={(e) => setSyncBasePrice(e.target.checked)}
+                style={{ accentColor: 'var(--base)', marginTop: 2 }}
+              />
+              <span>
+                顺便将本次实际成交价（<b className="num">{form.price.toFixed(3)} 元</b>）同步更新为该标的网格起始基准价
+              </span>
+            </label>
+            <div className="text-[10px] muted mt-1 pl-[22px] leading-relaxed">
+              当前网格基准价 <span className="num">{formBasePrice.toFixed(3)}</span>，实际成交价偏离{' '}
+              <span className="num">{(((form.price - formBasePrice) / formBasePrice) * 100).toFixed(2)}%</span>
+              ；同步后只更新网格起点与后续触发线，不改已录入流水。
+            </div>
+            {(formPlan?.liveLog?.length ?? 0) > 0 && (
+              <button
+                className="btn btn-ghost h-5 px-1 mt-1 text-[10px] underline decoration-dotted"
+                style={{ color: 'var(--base)' }}
+                onClick={() => {
+                  setOpen(false)
+                  setLogCode(form.code)
+                }}
+              >
+                查看微调记录 / 恢复为最初推荐值
+              </button>
+            )}
+          </div>
+        )}
+
+        {form.net === 'base' && form.side === 'buy' && !basePriceMismatch && (formPlan?.liveLog?.length ?? 0) > 0 && (
+          <div className="mt-2 text-[10px] muted">
+            <button
+              className="underline decoration-dotted"
+              style={{ color: 'var(--base)' }}
+              onClick={() => {
+                setOpen(false)
+                setLogCode(form.code)
+              }}
+            >
+              查看微调记录 / 恢复为最初推荐值
+            </button>
+          </div>
+        )}
       </Modal>
 
       {/* ===== 导入交割单 ===== */}
@@ -994,7 +1348,7 @@ export default function LedgerPage() {
             </tr>
           </thead>
           <tbody>
-            {portfolio.etfs.map((e) => {
+            {livePortfolio.etfs.map((e) => {
               const cur = openSharesMap[e.code] ?? 0
               const target = Number(calTargets[e.code] ?? '')
               const diff = Number.isFinite(target) ? Math.round(target) - cur : 0
@@ -1021,7 +1375,7 @@ export default function LedgerPage() {
                 </tr>
               )
             })}
-            {!portfolio.etfs.length && (
+            {!livePortfolio.etfs.length && (
               <tr>
                 <td colSpan={4} className="text-center muted py-4">
                   没有已启用的标的
@@ -1030,6 +1384,288 @@ export default function LedgerPage() {
             )}
           </tbody>
         </table>
+      </Modal>
+
+      {/* ===== ✏️ 微调实盘策略 ===== */}
+      <Modal
+        open={liveOpen}
+        onClose={() => setLiveOpen(false)}
+        title={`✏️ 微调实盘策略 · ${active?.code ?? ''} ${active?.meta.shortName ?? ''}`}
+        width={640}
+        footer={
+          <>
+            <button className="btn" onClick={() => setLiveOpen(false)}>
+              取消
+            </button>
+            <button className="btn btn-primary" onClick={saveLiveEdit}>
+              保存微调（不改历史流水）
+            </button>
+          </>
+        }
+      >
+        <div
+          className="rounded-[7px] p-2.5 mb-3 text-[10.5px] muted leading-relaxed"
+          style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+        >
+          保存后<b style={{ color: 'var(--text)' }}>不会删除或重算任何已录入/已配对的历史流水</b>
+          ；只同步更新该标的后续的「网格清单」触发价与条件单参数卡、「K 线复盘」大小网水平虚线与破网预警，以及接下来 5
+          分钟 K 线增量自动记账使用的新档位（保留 <span className="mono">lastSyncedAt</span>，不回溯重复记账）。
+        </div>
+
+        <div
+          className="rounded-[8px] p-2.5 mb-3"
+          style={{ background: 'var(--base-bg)', border: '1px solid rgba(37,99,235,0.35)' }}
+        >
+          <label className="label">网格起始基准价（元）</label>
+          <div className="flex items-end gap-2 flex-wrap">
+            <div className="w-[150px]">
+              <NumberField
+                value={liveDraft.basePrice}
+                step={0.001}
+                onChange={setDraftBase}
+              />
+            </div>
+            <button
+              className="btn h-[30px]"
+              onClick={() => active && setDraftBase(active.meta.refPrice)}
+            >
+              用当前现价 {active?.meta.refPrice.toFixed(3) ?? ''}
+            </button>
+            <button
+              className="btn h-[30px]"
+              disabled={!(activeBaseAvg > 0)}
+              title={activeBaseAvg > 0 ? '取当前已录入底仓的成交均价' : '还没有底仓成交记录'}
+              onClick={() => setDraftBase(activeBaseAvg)}
+            >
+              用底仓实际成交均价 {activeBaseAvg > 0 ? activeBaseAvg.toFixed(3) : '—'}
+            </button>
+          </div>
+          <div className="text-[10px] muted mt-1 leading-relaxed num">
+            当前基准 {active?.basePrice.toFixed(3)} · 现价 {active?.meta.refPrice.toFixed(3)} · 启用时基准{' '}
+            {activePlan?.startPrice ? activePlan.startPrice.toFixed(3) : '—'} · 底仓均价{' '}
+            {activeBaseAvg > 0 ? activeBaseAvg.toFixed(3) : '—'}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div
+            className="rounded-[8px] p-2.5"
+            style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+          >
+            <div className="text-[11.5px] font-semibold mb-2" style={{ color: 'var(--small)' }}>
+              小网规则（等比）
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <NumberField
+                label="等比步长 %"
+                value={liveDraft.smallStepPct}
+                step={0.1}
+                suffix="%"
+                onChange={(v) => setLiveDraft((d) => ({ ...d, smallStepPct: v }))}
+              />
+              <NumberField
+                label="格数"
+                value={liveDraft.smallCount}
+                step={1}
+                suffix="格"
+                onChange={(v) => setLiveDraft((d) => ({ ...d, smallCount: v }))}
+              />
+              <NumberField
+                label="每笔份数"
+                value={liveDraft.smallShares}
+                step={100}
+                suffix="份"
+                onChange={(v) =>
+                  setLiveDraft((d) => ({ ...d, smallShares: Math.max(100, Math.round(v / 100) * 100) }))
+                }
+              />
+            </div>
+            <div className="text-[10px] muted mt-1.5">固定 {liveDraft.smallShares.toLocaleString('zh-CN')} 份/笔，100 的整数倍</div>
+          </div>
+
+          <div
+            className="rounded-[8px] p-2.5"
+            style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+          >
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <span className="text-[11.5px] font-semibold" style={{ color: 'var(--large)' }}>
+                大网规则（等差）
+              </span>
+              <Segmented
+                value={liveDraft.largeUnit}
+                options={[
+                  { value: 'pct', label: '按 %', color: 'var(--large)' },
+                  { value: 'abs', label: '固定元', color: 'var(--large)' },
+                ]}
+                onChange={(v) => setLiveDraft((d) => ({ ...d, largeUnit: v as 'pct' | 'abs' }))}
+              />
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {liveDraft.largeUnit === 'pct' ? (
+                <NumberField
+                  label="等差步长 %"
+                  value={liveDraft.largeStepPct}
+                  step={0.1}
+                  suffix="%"
+                  onChange={(v) =>
+                    setLiveDraft((d) => ({
+                      ...d,
+                      largeStepPct: v,
+                      largeDiff: round3h((d.basePrice * v) / 100),
+                    }))
+                  }
+                />
+              ) : (
+                <NumberField
+                  label="固定价差 元"
+                  value={liveDraft.largeDiff}
+                  step={0.001}
+                  prefix="¥"
+                  onChange={(v) =>
+                    setLiveDraft((d) => ({
+                      ...d,
+                      largeDiff: v,
+                      largeStepPct: d.basePrice > 0 ? round2h((v / d.basePrice) * 100) : d.largeStepPct,
+                    }))
+                  }
+                />
+              )}
+              <NumberField
+                label="格数"
+                value={liveDraft.largeCount}
+                step={1}
+                suffix="格"
+                onChange={(v) => setLiveDraft((d) => ({ ...d, largeCount: v }))}
+              />
+              <NumberField
+                label="每笔份数"
+                value={liveDraft.largeShares}
+                step={100}
+                suffix="份"
+                onChange={(v) =>
+                  setLiveDraft((d) => ({ ...d, largeShares: Math.max(100, Math.round(v / 100) * 100) }))
+                }
+              />
+            </div>
+            <div className="text-[10px] muted mt-1.5 num">
+              等价：{liveDraft.largeStepPct.toFixed(2)}% ≈ ¥{liveDraft.largeDiff.toFixed(3)}/格
+            </div>
+          </div>
+        </div>
+
+        <div
+          className="rounded-[8px] p-2.5 mt-3"
+          style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+        >
+          <Toggle
+            checked={liveDraft.turnCompOn}
+            onChange={(v) => setLiveDraft((d) => ({ ...d, turnCompOn: v }))}
+            label="是否开启拐点补偿（按补偿后的真实触发线展示）"
+            hint="开启后：真实买入线 = 理论买入价 × (1 − 补偿)，真实卖出线 = 理论卖出价 × (1 + 补偿)"
+          />
+          {liveDraft.turnCompOn && (
+            <div className="mt-2 flex items-end gap-2 flex-wrap">
+              <div className="w-[160px]">
+                <NumberField
+                  label="确认补偿比例 %"
+                  value={liveDraft.turnCompPct}
+                  step={0.05}
+                  suffix="%"
+                  onChange={(v) => setLiveDraft((d) => ({ ...d, turnCompPct: v }))}
+                />
+              </div>
+              <div className="text-[10.5px] muted pb-1.5 leading-relaxed">
+                例：补偿 {(liveDraft.turnCompPct || 0).toFixed(2)}% 时，理论 0.980 买入线 →{' '}
+                <b className="num" style={{ color: 'var(--small)' }}>
+                  {(0.98 * (1 - (liveDraft.turnCompPct || 0) / 100)).toFixed(4)}
+                </b>
+                ，理论 1.000 卖出线 →{' '}
+                <b className="num" style={{ color: 'var(--large)' }}>
+                  {(1 * (1 + (liveDraft.turnCompPct || 0) / 100)).toFixed(4)}
+                </b>
+              </div>
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* ===== 实盘微调记录 / 恢复为最初推荐值 ===== */}
+      <Modal
+        open={!!logCode}
+        onClose={() => setLogCode(null)}
+        title={`实盘策略微调记录 · ${logCode ?? ''} ${ETF_MAP[logCode ?? '']?.shortName ?? ''}`}
+        width={600}
+        footer={
+          <>
+            <button className="btn" onClick={() => setLogCode(null)}>
+              关闭
+            </button>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                if (!logCode) return
+                if (
+                  !window.confirm(
+                    '恢复为最初推荐值将清除该标的的实盘微调（基准价/大小网/拐点补偿与手动滑块），回到智能推荐参数。\n\n历史流水与配对不会被删除或重算。继续？',
+                  )
+                )
+                  return
+                restoreLiveStrategy(logCode)
+                toast.show('已恢复为最初推荐值（历史流水未改动）')
+              }}
+            >
+              <RotateCcw size={12} /> 恢复为最初推荐值
+            </button>
+          </>
+        }
+      >
+        <div
+          className="rounded-[7px] p-2.5 mb-3 text-[11px] muted leading-relaxed"
+          style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+        >
+          这里只记录「实盘策略微调」的操作历史；恢复为最初推荐值只会清除微调参数并回到智能推荐公式，不会触碰任何历史成交或配对。
+        </div>
+        {logPlan?.liveLog?.length ? (
+          <div className="space-y-0">
+            {[...logPlan.liveLog]
+              .reverse()
+              .map((l, i) => (
+                <div
+                  key={i}
+                  className="flex items-start gap-2 py-2"
+                  style={{ borderBottom: '1px dashed var(--border)' }}
+                >
+                  <span
+                    className="chip shrink-0 text-[9.5px]"
+                    style={{
+                      background:
+                        l.kind === 'restore'
+                          ? 'var(--cash-bg)'
+                          : l.kind === 'base-sync'
+                            ? 'var(--base-bg)'
+                            : 'var(--large-bg)',
+                      color:
+                        l.kind === 'restore'
+                          ? 'var(--cash)'
+                          : l.kind === 'base-sync'
+                            ? 'var(--base)'
+                            : 'var(--warn)',
+                    }}
+                  >
+                    {l.kind === 'restore' ? '恢复推荐' : l.kind === 'base-sync' ? '底仓同步' : '手动微调'}
+                  </span>
+                  <div className="flex-1 min-w-0 text-[11px] leading-relaxed" style={{ color: 'var(--text)' }}>
+                    {l.text}
+                    <div className="text-[10px] muted num mt-0.5">
+                      {new Date(l.at).toLocaleString('zh-CN')}
+                    </div>
+                  </div>
+                </div>
+              ))}
+          </div>
+        ) : (
+          <div className="text-[11.5px] muted py-4 text-center">还没有微调记录</div>
+        )}
       </Modal>
     </div>
   )

@@ -33,7 +33,7 @@ function downloadCsv(filename: string, rows: string[][]) {
 const num = (v: number) => v.toLocaleString('zh-CN')
 
 export default function OrdersPage() {
-  const { strategy, portfolio, matched, ui, setUi, updatePlan, pool, addTrade } = useStore()
+  const { strategy, livePortfolio: portfolio, matched, ui, setUi, updatePlan, pool, addTrade } = useStore()
   const toast = useToast()
   const [net, setNet] = useState<'small' | 'large'>('small')
   const [showTable, setShowTable] = useState(false)
@@ -58,7 +58,8 @@ export default function OrdersPage() {
   }
 
   const meta = active.meta
-  const price = meta.refPrice
+  const price = active.basePrice // 实盘生效基准价（网格起点）
+  const curPrice = meta.refPrice
   const capBase = strategy.capitalMode === 'shared' ? pool.poolTotal : active.cashAmount
   const grids = net === 'small' ? active.smallGrids : active.largeGrids
   const upGrids = net === 'small' ? active.smallUpGrids : active.largeUpGrids
@@ -248,13 +249,13 @@ export default function OrdersPage() {
                     code: active.code,
                     net: 'base',
                     side: 'buy',
-                    price: price,
+                    price: curPrice,
                     shares: sh,
-                    fee: calcFee(round2(price * sh), strategy.fee),
+                    fee: calcFee(round2(curPrice * sh), strategy.fee),
                     time: new Date().toISOString(),
-                    note: '建底仓（手工录入）',
+                    note: '建底仓（手工录入，按现价）',
                   })
-                  toast.show(`已记一笔底仓买入：${num(sh)} 份 @ ${price.toFixed(3)}`)
+                  toast.show(`已记一笔底仓买入：${num(sh)} 份 @ ${curPrice.toFixed(3)}`)
                 }}
               >
                 <ArrowDownToLine size={12} /> 记底仓买入
@@ -267,7 +268,7 @@ export default function OrdersPage() {
       {/* 汇总条 */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5">
         {[
-          { l: '基准价（现价）', v: price.toFixed(3), c: 'var(--text)' },
+          { l: '基准价（实盘起始）', v: price.toFixed(3), c: 'var(--text)' },
           {
             l: '小网区间',
             v: `${smallLower.toFixed(3)} ~ ${smallUpper.toFixed(3)}`,

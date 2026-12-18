@@ -91,14 +91,38 @@ export function buildGrids(
   spec: GridSpec,
   budget: number,
   fee: FeeConfig,
+  /** 实盘指定的每笔固定份数（100 整数倍）；缺省/<=0 时按预算自动推导 */
+  sharesOverride?: number,
 ): GridLevel[] {
   if (!(basePrice > 0) || budget <= 0) return []
   const step = Math.max(0.0005, spec.step)
   const prices = downBuyPrices(basePrice, net, step, spec.count)
-  const shares = fixedShares(prices, budget)
+  const shares =
+    sharesOverride && sharesOverride > 0
+      ? Math.max(100, Math.floor(sharesOverride / 100) * 100)
+      : fixedShares(prices, budget)
   return prices.map((p, i) => {
     const sell = net === 'small' ? p / (1 - step) : p + basePrice * step
     return makeLevel(code, net, i + 1, 'down', p, sell, shares, fee)
+  })
+}
+
+/**
+ * 拐点补偿：把理论触发线平移为「真实触发线」并重算金额/手续费/净利。
+ *   买入触发价 = 理论价 × (1 − comp)
+ *   卖出触发价 = 理论价 × (1 + comp)
+ * 对应向下档与向上档（高抛/买回）统一适用；comp <= 0 时原样返回。
+ */
+export function applyTurnComp(levels: GridLevel[], comp: number, fee: FeeConfig): GridLevel[] {
+  const c = Math.max(0, Math.min(0.05, comp || 0))
+  if (!(c > 0)) return levels
+  return levels.map((l) => {
+    if (!(l.shares > 0)) return l
+    const buyPrice = round4(l.buyPrice * (1 - c))
+    const sellPrice = round4(l.sellPrice * (1 + c))
+    const nl = makeLevel(l.code, l.net, l.index, l.dir ?? 'down', buyPrice, sellPrice, l.shares, fee)
+    nl.id = l.id
+    return nl
   })
 }
 

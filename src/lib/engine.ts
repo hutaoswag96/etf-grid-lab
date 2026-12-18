@@ -10,6 +10,7 @@ import { ETF_MAP, corrOf } from './demoData'
 import { clamp, computeBasePct, defaultGridParams, floorLot, round2, round4 } from './fee'
 import { effectiveGrid, computeSmartGrid, featuresOf } from './smartGrid'
 import {
+  applyTurnComp,
   avgNetProfit,
   buildGrids,
   buildUpGrids,
@@ -52,6 +53,8 @@ export function computeEtfPlan(
   budget: number,
   fee: Strategy['fee'],
   riskMode: RiskMode = plan.riskMode,
+  /** 是否套用实盘微调（ledger/orders/chart/自动记账=true；策略生成器推荐视图=false） */
+  applyLive = true,
 ): EtfComputation {
   // 默认跟随分位自动推导底仓；用户手动拖过滑块（basePctAuto=false）才用存值
   const basePct =
@@ -64,16 +67,58 @@ export function computeEtfPlan(
   const smallBudget = round2(cashAmount * smallShare)
   const largeBudget = round2(cashAmount - smallBudget)
 
-  // 大小网参数：默认按该标的的真实波动特征智能定制，手动拖过则用存值
+  // 大小网参数：默认按该标的的真实波动特征智能定制，手动拖过则用存值；
+  // 实盘微调（plan.live）优先级最高，且不改写历史成交，只影响之后的触发线
+  const live = applyLive ? plan.live : undefined
   const grid = effectiveGrid(plan, meta, riskMode)
-  const smallSpec = grid.small
-  const largeSpec = grid.large
+  const anchorRef =
+    applyLive && plan.startPrice && plan.startPrice > 0 ? plan.startPrice : meta.refPrice
+  const basePrice = live?.basePrice && live.basePrice > 0 ? live.basePrice : anchorRef
+  const basePriceAdjusted =
+    live?.basePrice != null && Math.abs(live.basePrice - anchorRef) > 1e-9
 
-  const smallGrids = buildGrids(meta.code, meta.refPrice, 'small', smallSpec, smallBudget, fee)
-  const largeGrids = buildGrids(meta.code, meta.refPrice, 'large', largeSpec, largeBudget, fee)
+  const smallSpec = {
+    ...grid.small,
+    step: live?.smallStep != null ? live.smallStep : grid.small.step,
+    count: live?.smallCount != null ? live.smallCount : grid.small.count,
+  }
+  const largeStepLive =
+    live?.largeDiff != null && live.largeDiff > 0
+      ? live.largeDiff / basePrice
+      : live?.largeStep != null
+        ? live.largeStep
+        : grid.large.step
+  const largeSpec = {
+    ...grid.large,
+    step: Math.max(0.0005, largeStepLive),
+    count: live?.largeCount != null ? live.largeCount : grid.large.count,
+  }
+
+  const turnComp = live?.turnCompOn ? clamp(live.turnComp ?? 0.003, 0.0001, 0.05) : 0
+
+  const smallGridsRaw = buildGrids(
+    meta.code,
+    basePrice,
+    'small',
+    smallSpec,
+    smallBudget,
+    fee,
+    live?.smallShares,
+  )
+  const largeGridsRaw = buildGrids(
+    meta.code,
+    basePrice,
+    'large',
+    largeSpec,
+    largeBudget,
+    fee,
+    live?.largeShares,
+  )
+  const smallGrids = applyTurnComp(smallGridsRaw, turnComp, fee)
+  const largeGrids = applyTurnComp(largeGridsRaw, turnComp, fee)
 
   /* 底仓份数 / 每笔固定份数 / 最小保留 / 最大持仓 —— 券商条件单要的 4 个数字 */
-  const baseShares = floorLot(baseAmount / meta.refPrice)
+  const baseShares = floorLot(baseAmount / basePrice)
   // 最少保留底仓的一半，防止牛市里向上卖出档把底仓卖光
   const minKeepShares = floorLot(baseShares * 0.5)
   const smallShares = smallGrids[0]?.shares ?? 0
@@ -86,22 +131,30 @@ export function computeEtfPlan(
     // 向上卖出档由底仓（扣除保留部分）供货，不能超过手头可卖的份数
     return clamp(Math.min(want, Math.floor(upRoom / lot)), 0, 14)
   }
-  const smallUpGrids = buildUpGrids(
-    meta.code,
-    meta.refPrice,
-    'small',
-    smallSpec.step,
-    upCountFor('small', smallSpec, smallShares),
-    smallShares,
+  const smallUpGrids = applyTurnComp(
+    buildUpGrids(
+      meta.code,
+      basePrice,
+      'small',
+      smallSpec.step,
+      upCountFor('small', smallSpec, smallShares),
+      smallShares,
+      fee,
+    ),
+    turnComp,
     fee,
   )
-  const largeUpGrids = buildUpGrids(
-    meta.code,
-    meta.refPrice,
-    'large',
-    largeSpec.step,
-    upCountFor('large', largeSpec, largeShares),
-    largeShares,
+  const largeUpGrids = applyTurnComp(
+    buildUpGrids(
+      meta.code,
+      basePrice,
+      'large',
+      largeSpec.step,
+      upCountFor('large', largeSpec, largeShares),
+      largeShares,
+      fee,
+    ),
+    turnComp,
     fee,
   )
 
@@ -109,8 +162,8 @@ export function computeEtfPlan(
   const largeCapitalUsed = capitalUsed(largeGrids)
   const idleCash = round2(cashAmount - smallCapitalUsed - largeCapitalUsed)
 
-  const smallDepth = maxDrawdownDepth(meta.refPrice, smallGrids)
-  const largeDepth = maxDrawdownDepth(meta.refPrice, largeGrids)
+  const smallDepth = maxDrawdownDepth(basePrice, smallGrids)
+  const largeDepth = maxDrawdownDepth(basePrice, largeGrids)
   // 大小网叠加后的理论最大抗跌深度（以最深的大网档位为准）
   const deepest = Math.max(smallDepth, largeDepth)
 
@@ -127,6 +180,9 @@ export function computeEtfPlan(
     smallCount: smallGrids.length,
     largeStep: largeSpec.step,
     largeCount: largeGrids.length,
+    basePrice: round4(basePrice),
+    basePriceAdjusted,
+    turnComp,
     smallGrids,
     largeGrids,
     smallUpGrids,
@@ -167,7 +223,7 @@ export interface PortfolioResult {
   avgCorrelation: number
 }
 
-export function computePortfolio(strategy: Strategy): PortfolioResult {
+export function computePortfolio(strategy: Strategy, applyLive = false): PortfolioResult {
   const active = strategy.plans.filter((p) => p.enabled && ETF_MAP[p.code])
   const weightSum = active.reduce((s, p) => s + Math.max(0, p.weightPct), 0)
   const etfs: EtfComputation[] = []
@@ -176,7 +232,7 @@ export function computePortfolio(strategy: Strategy): PortfolioResult {
     const meta = ETF_MAP[plan.code]
     const w = weightSum > 0 ? Math.max(0, plan.weightPct) / weightSum : 1 / Math.max(1, active.length)
     etfs.push(
-      computeEtfPlan(plan, meta, round2(strategy.totalCapital * w), strategy.fee, strategy.riskMode),
+      computeEtfPlan(plan, meta, round2(strategy.totalCapital * w), strategy.fee, strategy.riskMode, applyLive),
     )
   }
 

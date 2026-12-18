@@ -28,7 +28,8 @@ export interface TicketData {
 export function buildTicket(comp: EtfComputation, net: 'small' | 'large'): TicketData {
   const isSmall = net === 'small'
   const meta = comp.meta
-  const price = meta.refPrice
+  // 条件单基准价取实盘生效的网格起始价（未微调时 = 启用时价 / 当前参考价）
+  const price = comp.basePrice
   const down = isSmall ? comp.smallGrids : comp.largeGrids
   const up = isSmall ? comp.smallUpGrids : comp.largeUpGrids
   const step = isSmall ? comp.smallStep : comp.largeStep
@@ -50,12 +51,15 @@ export function buildTicket(comp: EtfComputation, net: 'small' | 'large'): Ticke
 
   const text = [
     `【${meta.code} ${meta.shortName} · ${isSmall ? '小网（等比）' : '大网（等差）'} 条件单】`,
-    `基准价（现价）：${price.toFixed(3)}`,
+    `基准价（实盘起始）：${price.toFixed(3)}`,
     `价格区间：${lower.toFixed(3)} ~ ${upper.toFixed(3)}`,
     `触发步长：${stepText}`,
     `每笔委托数量：${shares.toLocaleString('zh-CN')} 份（固定）`,
     `最小底仓保留：${minKeep.toLocaleString('zh-CN')} 份`,
     `最大持仓上限：${maxHold.toLocaleString('zh-CN')} 份`,
+    ...(comp.turnComp > 0
+      ? [`拐点补偿：确认 ${(comp.turnComp * 100).toFixed(2)}%（真实买入线=理论线×(1−补偿)，真实卖出线=理论线×(1+补偿)）`]
+      : []),
     `（先买底仓 ${comp.baseShares.toLocaleString('zh-CN')} 份；建议开启「回落拐点」确认）`,
   ].join('\n')
 
@@ -95,7 +99,7 @@ export function OrderTicketCard({
   const t = buildTicket(comp, net)
   const color = t.isSmall ? 'var(--small)' : 'var(--large)'
   const bg = t.isSmall ? 'var(--small-bg)' : 'var(--large-bg)'
-  const price = comp.meta.refPrice
+  const price = comp.basePrice
 
   return (
     <div
@@ -125,7 +129,7 @@ export function OrderTicketCard({
         </button>
       </div>
 
-      <Field k="① 基准价（现价）" v={`${price.toFixed(3)} 元`} hint="App 里填「当前价 / 触发基准价」" />
+      <Field k="① 基准价（实盘起始）" v={`${price.toFixed(3)} 元`} hint="App 里填「触发基准价」（实盘策略基准价）" />
       <Field
         k="② 价格区间"
         v={`${t.lower.toFixed(3)} ~ ${t.upper.toFixed(3)}`}
@@ -148,6 +152,12 @@ export function OrderTicketCard({
       <div className="mt-2 text-[9.5px] muted leading-relaxed">
         建议开启「回落拐点 / 反弹确认」再触发；两张单互不干扰，先挂大网再挂小网。预算 ¥{money(t.isSmall ? comp.smallBudget : comp.largeBudget, 0)}
         ，满铺占用 ¥{money(t.isSmall ? comp.smallCapitalUsed : comp.largeCapitalUsed, 0)}。
+        {comp.turnComp > 0 && (
+          <span style={{ color: 'var(--warn)' }}>
+            {' '}
+            已开启拐点补偿 {(comp.turnComp * 100).toFixed(2)}%：价格区间与逐格点位已按补偿后的真实触发线展示。
+          </span>
+        )}
       </div>
     </div>
   )

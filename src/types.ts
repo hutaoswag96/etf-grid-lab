@@ -138,6 +138,40 @@ export interface EtfPlan {
   maxPoolShare: number
   /** 是否启用 */
   enabled: boolean
+  /** 策略启用时锁定的参考价（网格起始基准价的初始锚点） */
+  startPrice?: number
+  /** 实盘运行中的微调覆盖（不改历史流水；为空/缺省时按智能推荐） */
+  live?: LiveStrategy
+  /** 实盘微调历史记录（最新追加，最多保留 40 条） */
+  liveLog?: LiveChangeLog[]
+}
+
+/** 实盘运行中策略微调 */
+export interface LiveStrategy {
+  /** 网格起始基准价（用量实际建仓/券商基准） */
+  basePrice?: number
+  /** 小网（等比）实际步长（小数，0.025 = 2.5%） */
+  smallStep?: number
+  smallCount?: number
+  /** 小网每笔固定委托份数（100 整数倍） */
+  smallShares?: number
+  /** 大网步长比例（小数）；若同时存在 largeDiff 则以 largeDiff 为准 */
+  largeStep?: number
+  /** 大网固定价差（元） */
+  largeDiff?: number
+  largeCount?: number
+  largeShares?: number
+  /** 拐点补偿开关与确认比例（0.003 = 0.3%） */
+  turnCompOn?: boolean
+  turnComp?: number
+  updatedAt?: string
+}
+
+/** 实盘微调历史 */
+export interface LiveChangeLog {
+  at: string
+  kind: 'manual' | 'base-sync' | 'restore'
+  text: string
 }
 
 /** 策略组合（对应表 strategy） */
@@ -267,6 +301,12 @@ export interface EtfComputation {
   /** 生效的小网步长 / 格数 */
   smallStep: number
   smallCount: number
+  /** 实盘生效的网格起始基准价（live.basePrice → 启用时 startPrice → 当前参考价） */
+  basePrice: number
+  /** 基准价是否已按实盘微调（区别于启用时/参考价） */
+  basePriceAdjusted: boolean
+  /** 生效的拐点补偿比例（0 表示未开启；开启后各档触发线已按补偿后价格生成） */
+  turnComp: number
   /** 生效的大网步长 / 格数 */
   largeStep: number
   largeCount: number

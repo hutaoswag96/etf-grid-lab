@@ -13,7 +13,7 @@ interface RiskItem {
 }
 
 export default function ChartPage() {
-  const { strategy, portfolio, ui, setUi, pal, trades, matched, pool } = useStore()
+  const { strategy, livePortfolio: portfolio, ui, setUi, pal, trades, matched, pool } = useStore()
   const [showSmall, setShowSmall] = useState(true)
   const [showLarge, setShowLarge] = useState(true)
 
@@ -27,7 +27,7 @@ export default function ChartPage() {
   const risks = useMemo<RiskItem[]>(() => {
     const out: RiskItem[] = []
     if (!active) return out
-    const base = active.meta.refPrice
+    const base = active.basePrice
     const evalNet = (net: 'small' | 'large') => {
       const grids = (net === 'small' ? active.smallGrids : active.largeGrids).filter((g) => g.shares > 0)
       if (!grids.length) return

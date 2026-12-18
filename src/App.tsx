@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { StoreProvider, useStore } from './store'
 import { Sidebar, MobileTabBar } from './components/Sidebar'
 import { TopBar, KpiCards } from './components/TopBar'
@@ -9,6 +10,10 @@ import ChartPage from './pages/ChartPage'
 
 function Shell() {
   const { ui } = useStore()
+  // 切换页面时回到顶部，保证实盘页等从顶部卡片开始阅读
+  useEffect(() => {
+    window.scrollTo(0, 0)
+  }, [ui.page])
   return (
     <div className="flex min-h-screen" style={{ background: 'var(--bg)' }}>
       <Sidebar />
