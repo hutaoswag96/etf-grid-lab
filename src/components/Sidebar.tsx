@@ -2,12 +2,14 @@ import {
   Boxes,
   CandlestickChart,
   LayoutGrid,
+  Lock,
   Moon,
   NotebookPen,
   Palette,
   Rows3,
   Settings2,
   Sun,
+  Unlock,
   Wallet,
 } from 'lucide-react'
 import { useStore, type PageKey } from '../store'
@@ -22,7 +24,19 @@ const NAV: { key: PageKey; label: string; icon: typeof LayoutGrid; hint: string 
 ]
 
 export function Sidebar() {
-  const { ui, setUi, pool, kpi, strategy, resetAll } = useStore()
+  const { ui, setUi, pool, kpi, strategy, resetAll, toggleFocusLock } = useStore()
+  const locked = ui.focusLock
+  /** 锁定实盘 / 专注记账：隐藏配置页入口；解锁需一次简洁确认 */
+  const nav = locked ? NAV.filter((n) => n.key === 'ledger' || n.key === 'chart') : NAV
+  const onToggleLock = () => {
+    const ok = window.confirm(
+      locked
+        ? '解锁编辑模式？\n\n将重新显示「策略生成器」和「网格清单」，可以修改策略参数、抽水上限与标的配置。'
+        : '锁定实盘 / 专注记账模式？\n\n锁定后隐藏「策略生成器」「网格清单」入口，所有参数修改按钮、抽水上限滑块、删除标的按钮进入只读/隐藏状态，\n只保留日常用的「实盘记录本」和「K线复盘」，防止误触改乱策略。\n\n随时可点「解锁编辑模式」恢复。',
+    )
+    if (!ok) return
+    toggleFocusLock()
+  }
 
   return (
     <aside
@@ -42,7 +56,15 @@ export function Sidebar() {
 
       {/* Nav */}
       <nav className="px-2 space-y-[2px]">
-        {NAV.map((n) => {
+        {locked && (
+          <div
+            className="flex items-center gap-1.5 px-2.5 h-7 rounded-[7px] mb-1.5 text-[10.5px] font-medium"
+            style={{ background: 'var(--cash-bg)', color: 'var(--cash)', border: '1px solid rgba(16,185,129,0.35)' }}
+          >
+            <Lock size={11} /> 实盘专注模式 · 配置已锁定
+          </div>
+        )}
+        {nav.map((n) => {
           const active = ui.page === n.key
           const Icon = n.icon
           return (
@@ -96,6 +118,19 @@ export function Sidebar() {
       {/* 底部工具 */}
       <div className="px-2 pb-3 space-y-[2px]">
         <button
+          className="w-full flex items-center justify-center gap-1.5 px-2.5 h-9 rounded-[7px] text-[12px] font-semibold transition-colors mb-1.5"
+          onClick={onToggleLock}
+          title={locked ? '解锁后恢复策略生成器 / 网格清单，可修改参数' : '锁定后隐藏配置页，只保留实盘记录本与 K 线复盘，防误触'}
+          style={{
+            background: locked ? 'var(--cash-bg)' : 'var(--base-bg)',
+            color: locked ? 'var(--cash)' : 'var(--base)',
+            border: `1px solid ${locked ? 'rgba(16,185,129,0.42)' : 'rgba(37,99,235,0.38)'}`,
+          }}
+        >
+          {locked ? <Unlock size={13} /> : <Lock size={13} />}
+          {locked ? '解锁编辑模式' : '锁定实盘 / 专注记账'}
+        </button>
+        <button
           className="w-full flex items-center gap-2 px-2.5 h-8 rounded-[6px] text-[11.5px] muted hover:opacity-80"
           onClick={() => setUi({ scheme: ui.scheme === 'cn' ? 'us' : 'cn' })}
           title="切换 A股红涨绿跌 / 美股绿涨红跌"
@@ -110,15 +145,17 @@ export function Sidebar() {
           {ui.theme === 'dark' ? <Sun size={13} /> : <Moon size={13} />}
           {ui.theme === 'dark' ? '浅色（日常复盘）' : '深色（盯盘沉浸）'}
         </button>
-        <button
-          className="w-full flex items-center gap-2 px-2.5 h-8 rounded-[6px] text-[11.5px] muted hover:opacity-80"
-          onClick={() => {
-            if (confirm('确定清空本地保存的策略与全部交易流水？此操作不可撤销。')) resetAll()
-          }}
-        >
-          <Settings2 size={13} />
-          重置本地数据
-        </button>
+        {!locked && (
+          <button
+            className="w-full flex items-center gap-2 px-2.5 h-8 rounded-[6px] text-[11.5px] muted hover:opacity-80"
+            onClick={() => {
+              if (confirm('确定清空本地保存的策略与全部交易流水？此操作不可撤销。')) resetAll()
+            }}
+          >
+            <Settings2 size={13} />
+            重置本地数据
+          </button>
+        )}
       </div>
     </aside>
   )
@@ -126,12 +163,13 @@ export function Sidebar() {
 
 export function MobileTabBar() {
   const { ui, setUi } = useStore()
+  const nav = ui.focusLock ? NAV.filter((n) => n.key === 'ledger' || n.key === 'chart') : NAV
   return (
     <div
       className="md:hidden fixed bottom-0 left-0 right-0 z-40 flex items-stretch"
       style={{ background: 'var(--card)', borderTop: '1px solid var(--border)', paddingBottom: 'env(safe-area-inset-bottom)' }}
     >
-      {NAV.map((n) => {
+      {nav.map((n) => {
         const active = ui.page === n.key
         const Icon = n.icon
         return (

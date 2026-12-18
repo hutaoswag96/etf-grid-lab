@@ -33,7 +33,7 @@ function downloadCsv(filename: string, rows: string[][]) {
 const num = (v: number) => v.toLocaleString('zh-CN')
 
 export default function OrdersPage() {
-  const { strategy, livePortfolio: portfolio, matched, ui, setUi, updatePlan, pool, addTrade } = useStore()
+  const { strategy, livePortfolio: portfolio, matched, ui, updatePlan, pool, addTrade } = useStore()
   const toast = useToast()
   const [net, setNet] = useState<'small' | 'large'>('small')
   const [showTable, setShowTable] = useState(false)
@@ -141,40 +141,6 @@ export default function OrdersPage() {
   return (
     <div className="space-y-4">
       {toast.node}
-
-      {/* 标的切换 */}
-      <div className="flex flex-wrap items-center gap-2">
-        {portfolio.etfs.map((e) => {
-          const on = e.code === active.code
-          return (
-            <button
-              key={e.code}
-              onClick={() => setUi({ activeCode: e.code })}
-              className="flex items-center gap-2 px-2.5 h-[34px] rounded-[8px] transition-colors"
-              style={{
-                background: on ? 'var(--card)' : 'transparent',
-                border: `1px solid ${on ? 'var(--border)' : 'transparent'}`,
-                boxShadow: on ? '0 1px 2px rgba(15,23,42,0.06)' : 'none',
-              }}
-            >
-              <span className="mono text-[11.5px] font-semibold">{e.code}</span>
-              <span className="text-[11.5px]" style={{ color: on ? 'var(--text)' : 'var(--muted)' }}>
-                {e.meta.shortName}
-              </span>
-              <span
-                className="chip"
-                style={{
-                  background: 'var(--hover)',
-                  color:
-                    e.meta.percentile < 20 ? 'var(--base)' : e.meta.percentile > 70 ? 'var(--warn)' : 'var(--muted)',
-                }}
-              >
-                {e.meta.percentile.toFixed(0)}%
-              </span>
-            </button>
-          )
-        })}
-      </div>
 
       {/* ---------------- 第 0 步：建底仓 ---------------- */}
       <div

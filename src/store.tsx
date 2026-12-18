@@ -15,9 +15,10 @@ import type {
 import { computeKpi, computePortfolio, makePlan, type PortfolioResult } from './lib/engine'
 import { computePool, matchTrades, openPositionShares, type MatchResult } from './lib/trade'
 import { storage } from './lib/storage'
-import { computeBasePct, calcFee, round2 } from './lib/fee'
+import { computeBasePct } from './lib/fee'
 import { allocatePlans, setPlanWeight } from './lib/allocate'
 import { computeSmartGrid, featuresOf } from './lib/smartGrid'
+import { buildDemoTrades, demoTradesStale, isDemoTrade } from './lib/demoTrades'
 import { palette, type Palette } from './lib/theme'
 import {
   CLASSIC_TEMPLATE,
@@ -51,7 +52,10 @@ interface UiState {
   theme: Theme
   scheme: ColorScheme
   page: PageKey
+  /** 吸顶切换栏的标的筛选：'' = 全部；否则只看这一只 */
   activeCode: string
+  /** 实盘专注模式（锁定）：隐藏策略生成器/网格清单，防误触改乱配置 */
+  focusLock: boolean
 }
 
 interface Store {
@@ -87,6 +91,8 @@ interface Store {
   /** 撤销：把组合还原为快照 */
   restorePlans: (plans: EtfPlan[], name: string) => void
   setUi: (patch: Partial<UiState>) => void
+  /** 切换实盘专注模式（锁定后自动离开策略生成器/网格清单，回到实盘记录本） */
+  toggleFocusLock: () => void
   addTrade: (t: Omit<Trade, 'id' | 'strategyId'>) => void
   /** 修改单笔流水（修改自动记账误判的成交价/份数/手续费等） */
   updateTrade: (
@@ -139,7 +145,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       theme: 'dark',
       scheme: 'cn',
       page: 'generator',
-      activeCode: '513180',
+      activeCode: '',
+      focusLock: false,
     }),
   )
   const [autoSync, setAutoSync] = useState<AutoSyncState>(() => storage.loadAutoSync())
@@ -416,6 +423,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const setUi = useCallback((patch: Partial<UiState>) => setUiRaw((u) => ({ ...u, ...patch })), [])
 
+  const toggleFocusLock = useCallback(() => {
+    setUiRaw((u) => {
+      const next = !u.focusLock
+      const hideCurrent = u.page === 'generator' || u.page === 'orders'
+      return { ...u, focusLock: next, page: next && hideCurrent ? 'ledger' : u.page }
+    })
+  }, [])
+
   const addTrade = useCallback(
     (t: Omit<Trade, 'id' | 'strategyId'>) => {
       const trade: Trade = {
@@ -639,69 +654,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [addTrade, matched],
   )
 
-  /** 演示流水：按当前网格档位与预算生成，保证占用不超池、配对可复现 */
-  /**
-   * 演示流水：按当前标的真实 K 线「最近 15 个交易日」的实际价格生成，
-   * 保证 K 线复盘图上的 B/S 气泡落在对应 K 线附近（而非理论网格价）。
-   */
+  /** 演示流水：按当前标的真实 K 线最近 20 根的 [low, high] 区间动态生成，B/S 紧贴真实 K 线；保留真实流水 */
   const seedDemoTrades = useCallback(() => {
-    const out: Trade[] = []
-    let seq = 0
-    const push = (
-      code: string,
-      net: Trade['net'],
-      side: Trade['side'],
-      price: number,
-      shares: number,
-      date: string,
-    ) => {
-      if (!(price > 0) || shares <= 0) return
-      const amount = round2(price * shares)
-      out.push({
-        id: `demo-${seq++}`,
-        strategyId: strategy.id,
-        code,
-        net,
-        side,
-        price: round2(price),
-        shares,
-        fee: calcFee(amount, strategy.fee),
-        time: new Date(`${date}T14:55:00`).toISOString(),
-        note: '演示数据（取自近 15 个交易日真实行情）',
-        source: 'demo',
-      })
-    }
-    const lot = (price: number, amount: number) =>
-      Math.max(100, Math.floor(amount / Math.max(price, 0.001) / 100) * 100)
+    setTrades((prev) => [...prev.filter((t) => !isDemoTrade(t)), ...buildDemoTrades(portfolio, strategy.fee, strategy.id)])
+  }, [portfolio, strategy.fee, strategy.id])
 
-    portfolio.etfs.forEach((e) => {
-      const bars = klineOf(e.code).slice(-15)
-      if (bars.length < 6) return
-      const at = (k: number) => bars[Math.min(bars.length - 1, Math.max(0, k))]
-
-      // 底仓：区间首日收盘买入 60% 底仓额度（不占备用金池）
-      const b0 = at(0)
-      push(e.code, 'base', 'buy', b0.close, lot(b0.close, e.baseAmount * 0.6), b0.date)
-
-      // 小网：第 3 根买、第 6 根卖，卖价限定在该根的 [close, high] 区间内
-      const b1 = at(2)
-      const s1 = at(5)
-      const sz1 = lot(b1.close, e.smallBudget * 0.24)
-      const sellPrice = Math.min(s1.high, Math.max(s1.close, b1.close * 1.006))
-      push(e.code, 'small', 'buy', b1.close, sz1, b1.date)
-      if (sellPrice > 0) push(e.code, 'small', 'sell', sellPrice, sz1, s1.date)
-
-      // 小网第二笔：第 10 根买入，尚未卖出
-      const b2 = at(9)
-      push(e.code, 'small', 'buy', b2.close, lot(b2.close, e.smallBudget * 0.16), b2.date)
-
-      // 大网：第 12 根买入，尚未卖出
-      const b3 = at(11)
-      push(e.code, 'large', 'buy', b3.close, lot(b3.close, e.largeBudget * 0.28), b3.date)
-    })
-
-    setTrades(out)
-  }, [strategy.id, strategy.fee, portfolio])
+  /** 已存在的演示流水若脱离当前 K 线（行情刷新/真实长周期 K 线替换），只重建演示部分，真实流水一笔不动 */
+  useEffect(() => {
+    if (!trades.some(isDemoTrade)) return
+    if (!demoTradesStale(trades)) return
+    setTrades((prev) => [...prev.filter((t) => !isDemoTrade(t)), ...buildDemoTrades(portfolio, strategy.fee, strategy.id)])
+  }, [trades, portfolio, strategy.fee, strategy.id, metaTick])
 
   const clearTrades = useCallback(() => setTrades([]), [])
 
@@ -739,6 +702,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     loadTemplate,
     restorePlans,
     setUi,
+    toggleFocusLock,
     addTrade,
     updateTrade,
     deleteTrade,

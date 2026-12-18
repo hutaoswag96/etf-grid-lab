@@ -1,10 +1,11 @@
-import { ArrowDownRight, ArrowUpRight, Check, Moon, RotateCcw, Sun } from 'lucide-react'
+import { useState } from 'react'
+import { ArrowDownRight, ArrowUpRight, Check, ChevronDown, ChevronUp, Lock, Moon, Sun, Unlock } from 'lucide-react'
 import { useStore } from '../store'
 import { money, round2 } from '../lib/fee'
 import { ETF_MAP } from '../lib/demoData'
 
 export function TopBar() {
-  const { ui, setUi, strategy, updateStrategy } = useStore()
+  const { ui, setUi, strategy, updateStrategy, toggleFocusLock } = useStore()
   const titles: Record<string, { t: string; s: string }> = {
     generator: { t: '组合策略生成器', s: '估值分位驱动底仓 · 大小交叉双网格' },
     orders: { t: '网格清单 & 条件单助手', s: '等比小网 / 等差大网 · 100 份整数倍委托' },
@@ -25,11 +26,32 @@ export function TopBar() {
         </div>
         <input
           className="input hidden sm:block"
-          style={{ width: 180, height: 28 }}
+          style={{ width: 160, height: 28, opacity: ui.focusLock ? 0.55 : 1 }}
           value={strategy.name}
+          disabled={ui.focusLock}
           onChange={(e) => updateStrategy({ name: e.target.value })}
-          title="策略名称（自动保存）"
+          title={ui.focusLock ? '实盘专注模式已锁定，解锁后可修改策略名称' : '策略名称（自动保存）'}
         />
+        <button
+          className="btn h-7 px-2 gap-1"
+          onClick={() => {
+            const ok = window.confirm(
+              ui.focusLock
+                ? '解锁编辑模式？\n\n将重新显示「策略生成器」和「网格清单」，可以修改策略参数、抽水上限与标的配置。'
+                : '锁定实盘 / 专注记账模式？\n\n锁定后隐藏「策略生成器」「网格清单」入口，所有参数修改按钮、抽水上限滑块、删除标的按钮进入只读/隐藏状态，\n只保留日常用的「实盘记录本」和「K线复盘」，防止误触改乱策略。\n\n随时可点「解锁编辑模式」恢复。',
+            )
+            if (ok) toggleFocusLock()
+          }}
+          title={ui.focusLock ? '实盘专注模式已锁定 · 点击解锁编辑' : '锁定实盘：隐藏策略生成器与网格清单，专注记账'}
+          style={
+            ui.focusLock
+              ? { borderColor: 'rgba(16,185,129,0.45)', color: 'var(--cash)', background: 'var(--cash-bg)' }
+              : undefined
+          }
+        >
+          {ui.focusLock ? <Unlock size={13} /> : <Lock size={13} />}
+          <span className="text-[11px] font-semibold hidden sm:inline">{ui.focusLock ? '解锁编辑' : '锁定实盘'}</span>
+        </button>
         <button
           className="btn h-7 px-2"
           onClick={() => setUi({ scheme: ui.scheme === 'cn' ? 'us' : 'cn' })}
@@ -60,9 +82,11 @@ export function TopBar() {
 }
 
 export function KpiCards() {
-  const { kpi, pool, matched, strategy, portfolio } = useStore()
+  const { kpi, pool, matched, strategy, portfolio, ui, setUi } = useStore()
+  const [poolOpen, setPoolOpen] = useState(false)
   const profit = kpi.realizedProfit
   const profitUp = profit >= 0
+  const poolRows = Object.entries(pool.byCode)
 
   const cards = [
     {
@@ -99,24 +123,107 @@ export function KpiCards() {
   ]
 
   return (
-    <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 mb-4">
-      {cards.map((c) => (
-        <div key={c.label} className="card px-3.5 py-3">
-          <div className="text-[10.5px] muted tracking-wide">{c.label}</div>
-          <div className="kpi-value mt-1" style={{ color: c.color }}>
-            {c.value}
-          </div>
-          <div className="text-[10.5px] muted mt-1 num truncate">{c.sub}</div>
-          {c.bar !== null && (
-            <div className="mt-2 h-[3px] rounded-full overflow-hidden" style={{ background: 'var(--border)' }}>
-              <div
-                className="h-full rounded-full transition-all"
-                style={{ width: `${Math.min(100, c.bar * 100)}%`, background: c.barColor }}
-              />
+    <div className="mb-4">
+      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
+        {cards.map((c, i) => {
+          const isPool = i === 0
+          return (
+            <div key={c.label} className="card px-3.5 py-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[10.5px] muted tracking-wide truncate">{c.label}</div>
+                {isPool && (
+                  <button
+                    className="btn btn-ghost h-5 px-1.5 text-[10px] shrink-0"
+                    style={{ color: 'var(--base)' }}
+                    onClick={() => setPoolOpen((v) => !v)}
+                    title="点击展开 / 收起各标的池占用明细"
+                  >
+                    {poolOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                    {poolOpen ? '收起' : '各标的占用'}
+                  </button>
+                )}
+              </div>
+              <div className="kpi-value mt-1" style={{ color: c.color }}>
+                {c.value}
+              </div>
+              <div className="text-[10.5px] muted mt-1 num truncate">{c.sub}</div>
+              {c.bar !== null && (
+                <>
+                  <div className="mt-2 h-[3px] rounded-full overflow-hidden" style={{ background: 'var(--border)' }}>
+                    <div
+                      className="h-full rounded-full transition-all"
+                      style={{ width: `${Math.min(100, c.bar * 100)}%`, background: c.barColor }}
+                    />
+                  </div>
+                  {isPool && (
+                    <div className="mt-1.5 flex items-center gap-1.5 text-[10px] muted num">
+                      {poolRows.map(([code, s]) => (
+                        <button
+                          key={code}
+                          className="inline-flex items-center gap-1 hover:opacity-75"
+                          title={`${code} ${ETF_MAP[code]?.shortName ?? ''}：占用 ${(s.usage * 100).toFixed(0)}% · ¥${money(s.occupied, 0)} / 上限 ¥${money(s.cap, 0)}`}
+                          onClick={() => setUi({ activeCode: code, page: 'ledger' })}
+                        >
+                          <i
+                            className="inline-block w-2 h-[3px] rounded-full"
+                            style={{
+                              background: s.usage >= 1 ? 'var(--danger)' : s.usage >= 0.9 ? 'var(--warn)' : 'var(--base)',
+                            }}
+                          />
+                          <span className="mono">{code}</span>
+                          <span>{(s.usage * 100).toFixed(0)}%</span>
+                        </button>
+                      ))}
+                      {!poolRows.length && <span>尚未启用任何标的</span>}
+                    </div>
+                  )}
+                </>
+              )}
             </div>
-          )}
+          )
+        })}
+      </div>
+      {poolOpen && (
+        <div
+          className="card px-3.5 py-2.5 mt-2"
+          style={{ background: 'var(--bg)' }}
+        >
+          <div className="flex items-center justify-between mb-1.5">
+            <span className="text-[11px] font-semibold">
+              {strategy.capitalMode === 'shared' ? '共用备用金池 · 各标的占用明细' : '单标的独立池 · 各标的占用明细'}
+            </span>
+            <span className="text-[10px] muted num">
+              已占用 ¥{money(pool.poolTotal - kpi.poolAvailable, 0)} / 总量 ¥{money(pool.poolTotal, 0)} · 可用 ¥{money(kpi.poolAvailable, 0)}
+            </span>
+          </div>
+          <div className="space-y-1.5">
+            {poolRows.map(([code, s]) => {
+              const meta = ETF_MAP[code]
+              return (
+                <div key={code} className="flex items-center gap-2.5">
+                  <div className="w-[116px] shrink-0 text-[10.5px] truncate">
+                    <span className="mono">{code}</span>{' '}
+                    <span className="muted">{meta?.shortName?.replace('ETF', '')}</span>
+                  </div>
+                  <div className="flex-1 h-[5px] rounded-full overflow-hidden" style={{ background: 'var(--border)' }}>
+                    <div
+                      className="h-full rounded-full transition-all"
+                      style={{
+                        width: `${Math.min(100, s.usage * 100)}%`,
+                        background: s.usage >= 1 ? 'var(--danger)' : s.usage >= 0.9 ? 'var(--warn)' : 'var(--base)',
+                      }}
+                    />
+                  </div>
+                  <div className="w-[150px] text-right text-[10px] muted num shrink-0">
+                    {(s.usage * 100).toFixed(0)}% · ¥{money(s.occupied, 0)}/¥{money(s.cap, 0)}
+                  </div>
+                </div>
+              )
+            })}
+            {!poolRows.length && <div className="text-[10.5px] muted">尚未启用任何标的</div>}
+          </div>
         </div>
-      ))}
+      )}
     </div>
   )
 }

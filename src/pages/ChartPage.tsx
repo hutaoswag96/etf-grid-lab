@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react'
 import { AlertOctagon, AlertTriangle, CandlestickChart, ShieldCheck, TrendingDown, Waves } from 'lucide-react'
 import { useStore } from '../store'
-import { Card, SectionHeader, Segmented, Badge } from '../components/ui'
+import { Card, SectionHeader, Badge } from '../components/ui'
 import { Chart } from '../components/Chart'
-import { klineOf, ETF_MAP } from '../lib/demoData'
+import { klineOf } from '../lib/demoData'
 import { money, pct } from '../lib/fee'
 
 interface RiskItem {
@@ -12,8 +12,15 @@ interface RiskItem {
   detail: string
 }
 
+/** 绘图区几何（与 ECharts grid 配置保持一致），用于右侧价格标签的像素级避让 */
+const CHART_H = 420
+const GRID_TOP = 30
+const GRID_BOTTOM = 52
+const LABEL_GAP = 16
+const LABEL_H = 14
+
 export default function ChartPage() {
-  const { strategy, livePortfolio: portfolio, ui, setUi, pal, trades, matched, pool } = useStore()
+  const { livePortfolio: portfolio, ui, pal, trades, matched, pool } = useStore()
   const [showSmall, setShowSmall] = useState(true)
   const [showLarge, setShowLarge] = useState(true)
 
@@ -84,24 +91,85 @@ export default function ChartPage() {
     [active, showLarge],
   )
 
-  const option = useMemo(() => {
-    const dates = bars.map((b) => b.date)
-    const idxOf = (t: string) => {
-      const d = t.slice(0, 10)
-      const exact = dates.indexOf(d)
-      if (exact >= 0) return exact
-      // 找最近的早于该日的交易日
-      let lo = 0
-      for (let i = 0; i < dates.length; i++) if (dates[i] <= d) lo = i
-      return lo
-    }
-    const allGridPrices = [...gridLinesSmall, ...gridLinesLarge]
+  const yRange = useMemo(() => {
     const lows = bars.map((b) => b.low)
     const highs = bars.map((b) => b.high)
-    const yMin = Math.min(...lows, ...allGridPrices, meta?.refPrice ?? 0)
-    const yMax = Math.max(...highs, ...allGridPrices, meta?.refPrice ?? 0)
+    const prices = [...gridLinesSmall, ...gridLinesLarge, meta?.refPrice ?? 0]
+    const yMin = Math.min(...lows, ...prices)
+    const yMax = Math.max(...highs, ...prices)
+    return {
+      lo: Number((yMin * 0.992).toFixed(3)),
+      hi: Number((yMax * 1.008).toFixed(3)),
+    }
+  }, [bars, gridLinesSmall, gridLinesLarge, meta])
 
+  const chartData = useMemo(() => {
+    const dates = bars.map((b) => b.date)
+    const lastIdx = Math.max(0, bars.length - 1)
+    const idxOf = (t: string) => {
+      const d = new Date(t)
+      const ds = isNaN(d.getTime())
+        ? t.slice(0, 10)
+        : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+      const exact = dates.indexOf(ds)
+      if (exact >= 0) return exact
+      // 找最近的早于该日的交易日（超出范围则夹到首/末根）
+      let lo = 0
+      let found = false
+      for (let i = 0; i < dates.length; i++) {
+        if (dates[i] <= ds) {
+          lo = i
+          found = true
+        }
+      }
+      if (found) return lo
+      return ds > dates[lastIdx] ? lastIdx : 0
+    }
+    const { lo, hi } = yRange
+
+    /* ---------- 右侧价格标签：按像素坐标纵向避让，最小间距 16px ---------- */
+    const rawLabels = [
+      ...gridLinesSmall.map((p) => ({ p, tag: '小', color: pal.small })),
+      ...gridLinesLarge.map((p) => ({ p, tag: '大', color: pal.large })),
+    ]
+      .map((l) => ({
+        ...l,
+        rawY: GRID_TOP + ((hi - l.p) / Math.max(1e-9, hi - lo)) * (CHART_H - GRID_TOP - GRID_BOTTOM),
+      }))
+      .sort((a, b) => a.rawY - b.rawY)
+    const ys = rawLabels.map((l) => l.rawY)
+    // 默认把标签限制在绘图区内（不压住底部缩放条与 X 轴日期）；档位极多时才放宽到整张图
+    const plotMin = GRID_TOP + 2
+    const plotMax = CHART_H - GRID_BOTTOM - 2
+    const needSpan = Math.max(0, rawLabels.length - 1) * LABEL_GAP
+    const minY = needSpan <= plotMax - plotMin ? plotMin : LABEL_H / 2
+    const maxY = needSpan <= plotMax - plotMin ? plotMax : CHART_H - LABEL_H / 2
+    // 先自上而下推开，再从下往上回推（两者都做，避免底部扎堆后回推失效），保证相邻标签间距恒 ≥ 16px
+    for (let i = 0; i < ys.length; i++) {
+      ys[i] = Math.min(maxY, Math.max(ys[i], i === 0 ? minY : ys[i - 1] + LABEL_GAP))
+    }
+    if (ys.length) {
+      ys[ys.length - 1] = Math.min(maxY, ys[ys.length - 1])
+      for (let i = ys.length - 2; i >= 0; i--) ys[i] = Math.max(minY, Math.min(ys[i], ys[i + 1] - LABEL_GAP))
+      // 若回推后顶部被压到 minY，再正向推一次兜底
+      for (let i = 1; i < ys.length; i++) ys[i] = Math.min(maxY, Math.max(ys[i], ys[i - 1] + LABEL_GAP))
+    }
+    const labels = rawLabels.map((l, i) => ({
+      p: l.p,
+      tag: l.tag,
+      color: l.color,
+      y: ys[i],
+      shifted: Math.abs(ys[i] - l.rawY) > 0.5,
+    }))
+
+    /* ---------- B/S 标记：锚定在对应 K 线的真实下沿 / 上沿 ---------- */
     const myTrades = trades.filter((t) => t.code === (meta?.code || ''))
+    const anchorOf = (t: (typeof myTrades)[number]) => {
+      const x = idxOf(t.time)
+      const bar = bars[Math.min(lastIdx, Math.max(0, x))] || t
+      // 买入三角贴在 K 线下沿（low），卖出三角贴在上沿（high）
+      return { x, p: t.side === 'buy' ? bar.low : bar.high }
+    }
     /** 相邻两根以内的买卖点纵向错开，避免三角与 B/S 字母叠在一起 */
     const mkPts = (list: { x: number; p: number }[]) => {
       const sorted = [...list].sort((a, b) => a.x - b.x)
@@ -113,36 +181,23 @@ export default function ChartPage() {
         return { value: [pt.x, pt.p], symbolOffset: [0, flip ? 9 : 0] }
       })
     }
-    const buys = mkPts(myTrades.filter((t) => t.side === 'buy').map((t) => ({ x: idxOf(t.time), p: t.price })))
-    const sells = mkPts(myTrades.filter((t) => t.side === 'sell').map((t) => ({ x: idxOf(t.time), p: t.price })))
+    const buys = mkPts(myTrades.filter((t) => t.side === 'buy').map(anchorOf))
+    const sells = mkPts(myTrades.filter((t) => t.side === 'sell').map(anchorOf))
 
-    // 每条网格线必须带自己的 lineStyle，否则 markLine 会统一取 series 颜色（红/绿）
-    const mkLine = (data: number[], color: string, tag: string) =>
-      data.map((p, i) => ({
+    // 每条网格线带自己的 lineStyle，否则 markLine 会统一取 series 颜色（红/绿）；文字标签改由上方 HTML 叠层绘制
+    const mkLine = (data: number[], color: string) =>
+      data.map((p) => ({
         yAxis: p,
         lineStyle: { color, type: 'dashed' as const, width: 1, opacity: 0.8 },
-        label: {
-          show: i === 0 || i === data.length - 1,
-          formatter: `${tag} ${p.toFixed(3)}`,
-          // 贴右侧留白区（坐标轴外侧），避免压住最新 K 线与 B/S 气泡
-          position: 'end' as const,
-          distance: 2,
-          align: 'left' as const,
-          verticalAlign: 'middle' as const,
-          color,
-          fontSize: 9,
-          fontWeight: 600,
-          backgroundColor: pal.card,
-          padding: [1, 3] as [number, number],
-        },
+        label: { show: false },
       }))
 
     // 默认只显示最近 ~90 根，B/S 成交点才不至于挤成一条线
     const zoomStart = bars.length > 90 ? Number((100 - (90 / bars.length) * 100).toFixed(2)) : 0
 
-    return {
+    const option = {
       animation: false,
-      grid: { left: 6, right: 92, top: 30, bottom: 52, containLabel: true },
+      grid: { left: 6, right: 92, top: GRID_TOP, bottom: GRID_BOTTOM, containLabel: true },
       tooltip: {
         trigger: 'axis',
         axisPointer: { type: 'cross', label: { backgroundColor: pal.muted } },
@@ -175,10 +230,11 @@ export default function ChartPage() {
       },
       yAxis: {
         position: 'right',
-        min: Number((yMin * 0.992).toFixed(3)),
-        max: Number((yMax * 1.008).toFixed(3)),
+        min: lo,
+        max: hi,
         splitLine: { lineStyle: { color: pal.gridLine } },
-        axisLabel: { color: pal.axisLabel, fontSize: 10, formatter: (v: number) => v.toFixed(3) },
+        // 右侧价格刻度由带避让的网格价格标签代替，隐藏默认刻度文字避免重叠
+        axisLabel: { show: false },
       },
       dataZoom: [
         { type: 'inside', start: zoomStart, end: 100 },
@@ -208,10 +264,7 @@ export default function ChartPage() {
           markLine: {
             silent: true,
             symbol: 'none',
-            data: [
-              ...mkLine(gridLinesSmall, pal.small, '小'),
-              ...mkLine(gridLinesLarge, pal.large, '大'),
-            ],
+            data: [...mkLine(gridLinesSmall, pal.small), ...mkLine(gridLinesLarge, pal.large)],
             emphasis: { disabled: true },
           },
         },
@@ -220,7 +273,7 @@ export default function ChartPage() {
           type: 'scatter',
           data: buys,
           symbol: 'triangle',
-          symbolSize: 9,
+          symbolSize: 8,
           itemStyle: { color: pal.up, borderColor: pal.card, borderWidth: 1 },
           label: {
             show: true,
@@ -229,7 +282,7 @@ export default function ChartPage() {
             color: pal.up,
             fontSize: 9,
             fontWeight: 700,
-            distance: 4,
+            distance: 2,
           },
           z: 10,
         },
@@ -239,7 +292,7 @@ export default function ChartPage() {
           data: sells.map((d) => ({ ...d, symbolOffset: [0, -(d.symbolOffset?.[1] ?? 0)] })),
           symbol: 'triangle',
           symbolRotate: 180,
-          symbolSize: 9,
+          symbolSize: 8,
           itemStyle: { color: pal.down, borderColor: pal.card, borderWidth: 1 },
           label: {
             show: true,
@@ -248,13 +301,14 @@ export default function ChartPage() {
             color: pal.down,
             fontSize: 9,
             fontWeight: 700,
-            distance: 4,
+            distance: 2,
           },
           z: 10,
         },
       ],
     }
-  }, [bars, pal, gridLinesSmall, gridLinesLarge, trades, meta])
+    return { option, labels }
+  }, [bars, pal, gridLinesSmall, gridLinesLarge, trades, meta, yRange])
 
   if (!active || !meta) {
     return (
@@ -315,22 +369,10 @@ export default function ChartPage() {
         </div>
       </div>
 
-      {/* ===== 标的切换 + 图例 ===== */}
+      {/* ===== 图例（标的切换统一由顶部吸顶筛选栏完成，不再重复渲染） ===== */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {portfolio.etfs.map((e) => {
-            const on = e.code === active.code
-            return (
-              <button
-                key={e.code}
-                onClick={() => setUi({ activeCode: e.code })}
-                className="btn h-7"
-                style={on ? { borderColor: 'var(--base)', color: 'var(--base)', fontWeight: 600 } : undefined}
-              >
-                <span className="mono">{e.code}</span> {e.meta.shortName}
-              </button>
-            )
-          })}
+        <div className="text-[10.5px] muted">
+          吸顶「筛选标的」切换 ETF；红 B = 买入、绿 S = 卖出（贴在对应 K 线的下沿 / 上沿），虚线为小网（蓝）/ 大网（橙）触发价
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -368,7 +410,7 @@ export default function ChartPage() {
                 <Badge color="var(--warn)" bg="var(--large-bg)">模拟日K</Badge>
               )}
             </div>
-            <div className="text-[10.5px] muted mt-0.5 flex items-center gap-3">
+            <div className="text-[10.5px] muted mt-0.5 flex items-center gap-3 flex-wrap">
               <span>
                 最新 <span className="num font-semibold" style={{ color: 'var(--text)' }}>{last.toFixed(3)}</span>
               </span>
@@ -391,7 +433,34 @@ export default function ChartPage() {
             </div>
           </div>
         </div>
-        <Chart option={option as any} height={420} themeKey={`${ui.theme}-${ui.scheme}`} />
+        <div className="relative">
+          <Chart option={chartData.option as any} height={CHART_H} themeKey={`${ui.theme}-${ui.scheme}`} />
+          {/* 右侧网格价格标签：HTML 叠层绘制，相邻标签纵向避让 ≥16px */}
+          <div className="absolute inset-0 pointer-events-none overflow-hidden">
+            {chartData.labels.map((l, i) => (
+              <div
+                key={`${l.tag}-${l.p}-${i}`}
+                className="absolute right-[3px] num flex items-center justify-center"
+                style={{
+                  top: l.y - LABEL_H / 2,
+                  height: LABEL_H,
+                  padding: '0 4px',
+                  fontSize: 9,
+                  lineHeight: `${LABEL_H}px`,
+                  fontWeight: 600,
+                  color: l.color,
+                  background: pal.card,
+                  borderRadius: 3,
+                  border: `1px solid ${l.color}55`,
+                  whiteSpace: 'nowrap',
+                }}
+                title={l.shifted ? `${l.tag}网触发价 ${l.p.toFixed(3)}（与相邻档位接近，标签已上下避让）` : `${l.tag}网触发价 ${l.p.toFixed(3)}`}
+              >
+                {l.tag} {l.p.toFixed(3)}
+              </div>
+            ))}
+          </div>
+        </div>
       </Card>
 
       {/* ===== 档位临近视角 ===== */}

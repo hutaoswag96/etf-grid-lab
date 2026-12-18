@@ -96,11 +96,25 @@ export function buildGrids(
 ): GridLevel[] {
   if (!(basePrice > 0) || budget <= 0) return []
   const step = Math.max(0.0005, spec.step)
-  const prices = downBuyPrices(basePrice, net, step, spec.count)
-  const shares =
-    sharesOverride && sharesOverride > 0
-      ? Math.max(100, Math.floor(sharesOverride / 100) * 100)
-      : fixedShares(prices, budget)
+  let prices = downBuyPrices(basePrice, net, step, spec.count)
+  let shares = sharesOverride && sharesOverride > 0 ? Math.max(100, Math.floor(sharesOverride / 100) * 100) : 0
+  if (!shares) {
+    shares = fixedShares(prices, budget)
+    if (shares < 100 && prices.length) {
+      // 预算不足 1 手（如分位极高被降权的小额标的）：保底 1 手/档，只保留预算大致覆盖的档数（至少 1 档），
+      // 避免整张网 shares=0 → 没有触发价、K 线复盘画不出小/大网水平线
+      shares = 100
+      const kept: number[] = []
+      let acc = 0
+      for (const p of prices) {
+        const cost = p * shares
+        if (kept.length && acc + cost > budget * 1.0001) break
+        acc += cost
+        kept.push(p)
+      }
+      prices = kept.length ? kept : prices.slice(0, 1)
+    }
+  }
   return prices.map((p, i) => {
     const sell = net === 'small' ? p / (1 - step) : p + basePrice * step
     return makeLevel(code, net, i + 1, 'down', p, sell, shares, fee)

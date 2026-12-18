@@ -40,6 +40,8 @@ export const LOW_CORR_THRESHOLD = 0.3
 export const DEFENSIVE_CATS = new Set(['红利价值', '商品避险', '债券'])
 /** 低相关稳压资产合计占比保底 */
 export const DEFENSIVE_FLOOR = 0.2
+/** 每只启用标的的保底占比（%）：避免高估值标的被算成 0% 后没有预算、网格空心 */
+export const MIN_SINGLE_WEIGHT = 1
 /** 消融参数：ATR 基准（2% 日均振幅 = 1.0 分） */
 export const ATR_BASE = 0.02
 
@@ -190,6 +192,29 @@ function round100WithCap(weights: number[], cap: number): number[] {
   return out
 }
 
+/** 把每项抬到不低于 floor，超出的部分按「相对 floor 的富余量」从其它项扣回，总和不变 */
+function floorWeights(weights: number[], floor: number): number[] {
+  const n = weights.length
+  if (!n || !(floor > 0)) return weights
+  const w = [...weights]
+  for (let iter = 0; iter <= n + 2; iter++) {
+    const below = w.map((v, i) => (v < floor - 1e-9 ? i : -1)).filter((i) => i >= 0)
+    if (!below.length) break
+    let need = 0
+    for (const i of below) {
+      need += floor - w[i]
+      w[i] = floor
+    }
+    const above = w.map((v, i) => (v > floor + 1e-9 && !below.includes(i) ? i : -1)).filter((i) => i >= 0)
+    if (!above.length) break
+    const room = above.reduce((s, i) => s + (w[i] - floor), 0)
+    if (room <= 1e-9) break
+    const take = Math.min(need, room)
+    for (const i of above) w[i] -= take * ((w[i] - floor) / room)
+  }
+  return w
+}
+
 /**
  * 默认核心算法「安全边际与收益平衡（低估高弹优先）」。
  * 输入启用中的标的代码，输出各标的占比（百分比，0.1% 精度，合计 = 100）。
@@ -208,6 +233,10 @@ export function balancedWeights(codes: string[]): Record<string, number> {
   const cap = n >= 3 ? MAX_SINGLE_WEIGHT * 100 : 100 / n
   const defIdx = scores.map((x, i) => (x.lowCorr ? i : -1)).filter((i) => i >= 0)
   const nonDefIdx = scores.map((x, i) => (!x.lowCorr ? i : -1)).filter((i) => i >= 0)
+
+  // 0) 单只保底 1%：得分极低（例如分位接近 100%）的标的也保留观察仓，保证有预算铺出网格
+  const floorW = Math.min(MIN_SINGLE_WEIGHT, 100 / n)
+  weights = floorWeights(weights, floorW)
 
   // 1) 低相关稳压保底：合计 < 20% 时，将其整体抬到 20%，非稳压资产等比缩到 80%
   if (n >= 2 && defIdx.length && nonDefIdx.length) {

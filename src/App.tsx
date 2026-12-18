@@ -9,11 +9,15 @@ import LedgerPage from './pages/LedgerPage'
 import ChartPage from './pages/ChartPage'
 
 function Shell() {
-  const { ui } = useStore()
+  const { ui, setUi } = useStore()
   // 切换页面时回到顶部，保证实盘页等从顶部卡片开始阅读
   useEffect(() => {
     window.scrollTo(0, 0)
   }, [ui.page])
+  // 实盘专注模式（锁定）下，禁止停留在策略生成器 / 网格清单
+  useEffect(() => {
+    if (ui.focusLock && (ui.page === 'generator' || ui.page === 'orders')) setUi({ page: 'ledger' })
+  }, [ui.focusLock, ui.page, setUi])
   return (
     <div className="flex min-h-screen" style={{ background: 'var(--bg)' }}>
       <Sidebar />
@@ -22,8 +26,8 @@ function Shell() {
         <KpiCards />
         <EtfSwitcher />
         <div key={ui.page} className="animate-in">
-          {ui.page === 'generator' && <GeneratorPage />}
-          {ui.page === 'orders' && <OrdersPage />}
+          {ui.page === 'generator' && !ui.focusLock && <GeneratorPage />}
+          {ui.page === 'orders' && !ui.focusLock && <OrdersPage />}
           {ui.page === 'ledger' && <LedgerPage />}
           {ui.page === 'chart' && <ChartPage />}
         </div>

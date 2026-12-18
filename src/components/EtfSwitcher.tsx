@@ -7,6 +7,7 @@ import { useStore } from '../store'
 export function EtfSwitcher() {
   const { portfolio, ui, setUi } = useStore()
   if (!portfolio.etfs.length) return null
+  const isAll = !ui.activeCode || !portfolio.etfs.some((e) => e.code === ui.activeCode)
 
   return (
     <div
@@ -18,9 +19,23 @@ export function EtfSwitcher() {
       }}
     >
       <div className="flex items-center gap-1.5 overflow-x-auto" style={{ scrollbarWidth: 'none' }}>
-        <span className="text-[10.5px] muted shrink-0 mr-0.5">切换标的</span>
+        <span className="text-[10.5px] muted shrink-0 mr-0.5">筛选标的</span>
+        <button
+          onClick={() => setUi({ activeCode: '' })}
+          title="全部标的（不筛选，查看整个组合）"
+          className="shrink-0 flex items-center gap-1.5 h-[30px] px-3 rounded-full text-[11.5px] transition-all whitespace-nowrap"
+          style={{
+            background: isAll ? 'var(--base)' : 'var(--card)',
+            color: isAll ? '#fff' : 'var(--text)',
+            border: `1px solid ${isAll ? 'var(--base)' : 'var(--border)'}`,
+            fontWeight: isAll ? 600 : 500,
+          }}
+        >
+          全部
+          <span className="num opacity-75">{portfolio.etfs.length}</span>
+        </button>
         {portfolio.etfs.map((e) => {
-          const on = e.code === ui.activeCode
+          const on = !isAll && e.code === ui.activeCode
           return (
             <button
               key={e.code}
