@@ -1320,7 +1320,7 @@ export default function GeneratorPage() {
           <div className="mt-2.5 flex items-start gap-2 text-[10.5px] muted leading-relaxed">
             <CheckCircle2 size={12} className="shrink-0 mt-[2px]" style={{ color: 'var(--cash)' }} />
             <span>
-              顺序建议：先挂大网单 → 再挂小网单 → 成交后到「实盘记录本」记一笔或导入交割单。
+              顺序建议：先挂大网单 → 再挂小网单 → 成交后到「实盘记录本」记一笔（默认自动识别归属，全账本实时联动）。
               券商条件单只在券商端执行，本工具不会替你下单，也不会自动生成任何成交记录。
             </span>
           </div>

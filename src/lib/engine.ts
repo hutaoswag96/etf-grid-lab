@@ -361,12 +361,18 @@ export function buildDrawdownCurve(comp: EtfComputation, steps = 18, span = 0.5)
 export interface KpiSummary {
   poolAvailable: number
   poolTotal: number
+  /** 统一口径：网格占用 / 共用池总量（各标的占比小标签用同一分母） */
   poolUsage: number
   realizedProfit: number
   totalFee: number
   openCost: number
   openMarketValue: number
   openPnl: number
+  /** 底仓高抛回笼现金（与共用池分开） */
+  baseRecycledCash: number
+  /** 总资产 = 持仓总市值 + 共用池可用现金 + 底仓回笼现金 */
+  totalAssets: number
+  anomalyCount: number
   tradeCount: number
   pairCount: number
 }
@@ -383,16 +389,23 @@ export function computeKpi(
   const openMarketValue = round2(
     Object.entries(openShares).reduce((s, [code, sh]) => s + sh * (ETF_MAP[code]?.refPrice ?? 0), 0),
   )
+  const occupied = round2(
+    matched.openLots.filter((l) => l.net !== 'base').reduce((s, l) => s + l.cost, 0),
+  )
+  const baseRecycledCash = round2(Object.values(matched.baseRecycledCash).reduce((s, v) => s + v, 0))
   return {
     poolAvailable: available,
     poolTotal,
-    // 高抛底仓回款 / 已实现利润会让可用现金超过初始池总量，占用率按 0~1 夹紧，避免负值
-    poolUsage: poolTotal > 0 ? round4(clamp((poolTotal - available) / poolTotal, 0, 1)) : 0,
+    // 不提前四舍五入，保证各标的 shareOfPool 加总严格等于顶部总占用
+    poolUsage: poolTotal > 0 ? clamp(occupied / poolTotal, 0, 1) : 0,
     realizedProfit: matched.realizedProfit,
     totalFee: matched.totalFee,
     openCost,
     openMarketValue,
     openPnl: round2(openMarketValue - openCost),
+    baseRecycledCash,
+    totalAssets: round2(openMarketValue + available + baseRecycledCash),
+    anomalyCount: matched.anomalies.length,
     tradeCount: matched.matches.length + matched.openLots.length,
     pairCount: matched.matches.length,
   }

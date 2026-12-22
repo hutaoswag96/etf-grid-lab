@@ -14,7 +14,7 @@ import type {
   Trade,
 } from './types'
 import { computeKpi, computePortfolio, makePlan, type PortfolioResult } from './lib/engine'
-import { computePool, matchTrades, openPositionShares, type MatchResult } from './lib/trade'
+import { computePool, describeTradeImpact, matchTrades, openPositionShares, type MatchResult } from './lib/trade'
 import { storage } from './lib/storage'
 import { computeBasePct } from './lib/fee'
 import { allocatePlans, setPlanWeight } from './lib/allocate'
@@ -100,12 +100,13 @@ interface Store {
   setUi: (patch: Partial<UiState>) => void
   /** 切换实盘专注模式（锁定后自动离开策略生成器/网格清单，回到实盘记录本） */
   toggleFocusLock: () => void
-  addTrade: (t: Omit<Trade, 'id' | 'strategyId'>) => void
-  /** 修改单笔流水（修改自动记账误判的成交价/份数/手续费等） */
+  /** 新增一笔流水，返回联动重算结果摘要（用于 toast） */
+  addTrade: (t: Omit<Trade, 'id' | 'strategyId'>) => string
+  /** 修改单笔流水（修改自动记账误判的成交价/份数/手续费等），返回联动结果摘要 */
   updateTrade: (
     id: string,
     patch: Partial<Pick<Trade, 'price' | 'shares' | 'fee' | 'time' | 'side' | 'net' | 'note'>>,
-  ) => void
+  ) => string | null
   deleteTrade: (id: string) => void
   seedDemoTrades: () => void
   clearTrades: () => void
@@ -198,7 +199,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     () => Object.fromEntries(portfolio.etfs.map((e) => [e.code, e.cashAmount])),
     [portfolio],
   )
-  const matched = useMemo(() => matchTrades(trades), [trades])
+  // 唯一真相：任何流水增删改或页面加载，都按时间升序全量重算持仓/配对/底仓高抛/池现金
+  const matched = useMemo(
+    () => matchTrades(trades, { strategy, portfolio: livePortfolio }),
+    [trades, strategy, livePortfolio],
+  )
   const pool = useMemo(() => computePool(strategy, cashByCode, matched, trades), [strategy, cashByCode, matched, trades])
   const kpi = useMemo(
     () => computeKpi(strategy, matched, pool.available, pool.poolTotal),
@@ -453,20 +458,29 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const addTrade = useCallback(
-    (t: Omit<Trade, 'id' | 'strategyId'>) => {
+    (t: Omit<Trade, 'id' | 'strategyId'>): string => {
       const trade: Trade = {
         ...t,
         id: `tr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         strategyId: strategy.id,
       }
+      const ctx = { strategy, portfolio: livePortfolio }
+      const before = matchTrades(trades, ctx)
+      const after = matchTrades([...trades, trade], ctx)
       setTrades((prev) => [...prev, trade])
+      return describeTradeImpact(before, after, trade.id) ?? '已记账，全账本已实时联动重算'
     },
-    [strategy.id],
+    [strategy, livePortfolio, trades],
   )
 
   const updateTrade = useCallback<Store['updateTrade']>((id, patch) => {
-    setTrades((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)))
-  }, [])
+    const ctx = { strategy, portfolio: livePortfolio }
+    const before = matchTrades(trades, ctx)
+    const next = trades.map((t) => (t.id === id ? { ...t, ...patch } : t))
+    const after = matchTrades(next, ctx)
+    setTrades(next)
+    return describeTradeImpact(before, after, id)
+  }, [strategy, livePortfolio, trades])
 
   const deleteTrade = useCallback((id: string) => {
     setTrades((prev) => prev.filter((t) => t.id !== id))
@@ -817,6 +831,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const resetAll = useCallback(() => {
     storage.resetAll()
+    localStorage.removeItem('etf-grid-lab:ledger-version')
     setStrategyRaw(storage.loadStrategy())
     setTrades([])
     setAutoSync({ autoOnOpen: false, autoRefresh: true, codes: {} })

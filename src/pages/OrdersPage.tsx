@@ -290,7 +290,7 @@ export default function OrdersPage() {
                 <b style={{ color: 'var(--text)' }}>正确的下单顺序：</b>
                 ① 开盘买入底仓 {num(active.baseShares)} 份 → ② 在券商 App 建「大网」条件单（等差，每笔{' '}
                 {num(active.largeShares)} 份）→ ③ 再建「小网」条件单（等比，每笔 {num(active.smallShares)} 份）→
-                ④ 成交后到「实盘记录本」记一笔或导入交割单，池子占用会自动更新。
+                ④ 成交后到「实盘记录本」记一笔（默认自动识别），持仓与池子占用会自动联动重算。
                 <span style={{ color: 'var(--muted)' }}>（条件单只在券商端执行，本工具不会替你下单，也不会自动生成成交记录。）</span>
               </div>
             </div>

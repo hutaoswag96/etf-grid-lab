@@ -99,8 +99,11 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
 
   const cashByCode: Record<string, number> = {}
   for (const e of portfolio.etfs) cashByCode[e.code] = e.cashAmount
-  const baseMatched = matchTrades(trades)
+  // 与 store 使用同一上下文（实盘网格档位），保证自动识别归属与页面展示完全一致
+  const baseMatched = matchTrades(trades, { strategy, portfolio })
   const basePool = computePool(strategy, cashByCode, baseMatched, trades)
+  // 底仓高抛回笼现金独立于共用池：回笼进底仓现金口袋，回落买回从该口袋扣款
+  const recycledCash: Record<string, number> = { ...baseMatched.baseRecycledCash }
 
   const shared = strategy.capitalMode === 'shared'
   let globalAvail = basePool.available
@@ -204,10 +207,8 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
       }
     }
 
-    // 当前底仓可用份数：既有 trades 的底仓净持仓（FIFO 未平批次），高抛卖出扣减、回落买回补回
-    let baseHeld = baseMatched.openLots
-      .filter((l) => l.code === code && l.net === 'base')
-      .reduce((s, l) => s + l.shares, 0)
+    // 当前底仓可用份数：联动账本按真实总持仓守恒推导出的底仓（含跨归属扣减），高抛卖出扣减、回落买回补回
+    let baseHeld = baseMatched.positionsByCode[code]?.baseShares ?? 0
 
     let lastSyncedTs = prevState.lastSyncedAt ? Date.parse(prevState.lastSyncedAt) : NaN
     let lastPrice: number | undefined
@@ -288,7 +289,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
           })
           if (!trade) continue
           const proceedsNet = round2(lv.sellPrice * shares - trade.fee)
-          addAvail(code, proceedsNet)
+          recycledCash[code] = round2((recycledCash[code] ?? 0) + proceedsNet)
           baseHeld -= shares
           upHeld[lv.id] = {
             levelId: lv.id,
@@ -328,7 +329,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
           const fee = calcFee(amount, strategy.fee)
           const cost = round2(amount + fee)
           if (!(cost > 0)) continue
-          if (availOf(code) + 1e-6 < cost) {
+          if ((recycledCash[code] ?? 0) + 1e-6 < cost) {
             skippedPool++
             continue
           }
@@ -337,7 +338,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
             note: `自动同步 (${barTag(bar)} K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档回落买回（补回底仓） @ ${fmtBarTime(bar)}`,
           })
           if (!trade) continue
-          addAvail(code, -cost)
+          recycledCash[code] = round2((recycledCash[code] ?? 0) - cost)
           baseHeld += shares
           delete upHeld[lv.id]
           stat.buys++

@@ -5,10 +5,11 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   BookOpen,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Database,
-  FileUp,
+  Download,
   History,
   MoreHorizontal,
   Pencil,
@@ -16,19 +17,21 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Upload,
   Wallet,
   X,
 } from 'lucide-react'
 import { useStore } from '../store'
-import type { EtfComputation, EtfPlan, LiveStrategy, NetKind, Side, Trade } from '../types'
+import type { EtfPlan, LedgerTrade, LiveStrategy, NetKind, Side, Trade, TradeNet } from '../types'
 import { Card, SectionHeader, Segmented, Select, NumberField, Modal, Toggle, useToast, Badge } from '../components/ui'
 import { ETF_MAP } from '../lib/demoData'
 import { calcFee, money, pct, round2 } from '../lib/fee'
 import { isTradingNow } from '../lib/marketData'
 import { openPositionShares } from '../lib/trade'
-import { computePool } from '../lib/trade'
+import { applyBackup, downloadBackup, parseBackup } from '../lib/backup'
 
 const NET_LABEL: Record<NetKind, string> = { base: '底仓', small: '小网', large: '大网' }
 const NET_COLOR: Record<NetKind, string> = { base: 'var(--base)', small: 'var(--small)', large: 'var(--large)' }
@@ -36,60 +39,7 @@ const SOURCE_LABEL: Record<string, string> = {
   auto: '自动同步 (1m K线)',
   calibrate: '持仓校准',
   demo: '演示数据',
-  import: 'CSV 导入',
-}
-
-/* ------------------------- 券商交割单 CSV 解析 ------------------------- */
-type ParsedRow = Omit<Trade, 'id' | 'strategyId'> & { raw: string; error?: string }
-
-function parseBrokerCsv(text: string): ParsedRow[] {
-  const lines = text.split(/\r?\n/).filter((l) => l.trim())
-  if (!lines.length) return []
-  const split = (l: string) => {
-    // 支持逗号/制表符，忽略引号
-    const sep = l.includes('\t') ? '\t' : ','
-    return l.split(sep).map((c) => c.replace(/^"|"$/g, '').trim())
-  }
-  const head = split(lines[0])
-  const isHeader = head.some((h) => /时间|日期|代码|证券|买卖|价格|数量|金额|手续费/.test(h))
-  const rows = isHeader ? lines.slice(1) : lines
-  const idx = (names: string[], def: number) => {
-    if (!isHeader) return def
-    for (let i = 0; i < head.length; i++) if (names.some((n) => head[i].includes(n))) return i
-    return def
-  }
-  const iTime = idx(['时间', '日期'], 0)
-  const iCode = idx(['代码', '证券代码'], 1)
-  const iSide = idx(['买卖', '方向', '操作'], 2)
-  const iPrice = idx(['成交价', '价格'], 3)
-  const iShares = idx(['数量', '成交数量', '份数'], 4)
-  const iFee = idx(['手续费', '佣金', '费用'], 5)
-
-  return rows.map((line) => {
-    const c = split(line)
-    const sideRaw = (c[iSide] || '').trim()
-    const side: Side = /卖|sell|S/i.test(sideRaw) && !/买/.test(sideRaw) ? 'sell' : 'buy'
-    const meta = ETF_MAP[(c[iCode] || '').trim()]
-    const price = Number((c[iPrice] || '').replace(/[^\d.]/g, ''))
-    const shares = Number((c[iShares] || '').replace(/[^\d.]/g, ''))
-    const fee = Number((c[iFee] || '0').replace(/[^\d.]/g, '')) || 0
-    const timeRaw = (c[iTime] || '').replace(/[^\d\-: ]/g, '').trim()
-    const parsedTime = timeRaw ? new Date(timeRaw.replace(/^(\d{4})(\d{2})(\d{2})/, '$1-$2-$3')) : new Date()
-    const base: ParsedRow = {
-      code: meta ? meta.code : (c[iCode] || '').trim(),
-      net: 'small',
-      side,
-      price,
-      shares,
-      fee,
-      time: (isNaN(parsedTime.getTime()) ? new Date() : parsedTime).toISOString(),
-      note: 'CSV 导入',
-      raw: line,
-    }
-    if (!meta) base.error = `未知代码 ${c[iCode]}`
-    else if (!price || !shares) base.error = '价格/份数缺失'
-    return base
-  })
+  import: '历史存档',
 }
 
 interface LiveDraft {
@@ -146,12 +96,10 @@ export default function LedgerPage() {
   } = useStore()
   const toast = useToast()
   const [open, setOpen] = useState(false)
-  const [importOpen, setImportOpen] = useState(false)
-  const [parsed, setParsed] = useState<ParsedRow[]>([])
-  const fileRef = useRef<HTMLInputElement>(null)
+  const backupRef = useRef<HTMLInputElement>(null)
   const [calOpen, setCalOpen] = useState(false)
   const [calTargets, setCalTargets] = useState<Record<string, string>>({})
-  const [editing, setEditing] = useState<Trade | null>(null)
+  const [editing, setEditing] = useState<LedgerTrade | null>(null)
   const [editForm, setEditForm] = useState<{ price: number; shares: number; fee: number; time: string; note: string }>({
     price: 0,
     shares: 0,
@@ -183,7 +131,7 @@ export default function LedgerPage() {
   const codes = strategy.plans.map((p) => p.code)
   const [form, setForm] = useState<{
     code: string
-    net: NetKind
+    net: TradeNet
     side: Side
     price: number
     shares: number
@@ -191,7 +139,7 @@ export default function LedgerPage() {
     time: string
   }>({
     code: codes[0] || '513180',
-    net: 'small',
+    net: 'auto',
     side: 'buy',
     price: ETF_MAP[codes[0] || '513180']?.refPrice ?? 1,
     shares: 1000,
@@ -201,54 +149,80 @@ export default function LedgerPage() {
 
   const theoryFee = calcFee(round2(form.price * form.shares), strategy.fee)
 
-  /* 共用池流水（由成交量反推池变动） */
+  /* 共用池 / 底仓回笼流水（由联动账本按实际归属拆分） */
   const poolFlows = useMemo(() => {
-    const sorted = [...trades].sort((a, b) => new Date(b.time).getTime() - new Date(a.time).getTime())
-    return sorted.map((t) => {
-      const amount = round2(t.price * t.shares)
-      // 普通底仓不占用备用金池（池变动记 0）；自动高抛/回落买回动用底仓，卖出净额回池、买回从池扣款
-      const autoBase = t.net === 'base' && t.source === 'auto'
-      const flowsPool = t.net !== 'base' || autoBase
-      const delta = flowsPool ? (t.side === 'buy' ? -(amount + t.fee) : amount - t.fee) : 0
-      return { ...t, amount, delta }
-    })
-  }, [trades])
+    return [...matched.ledgerTrades]
+      .reverse()
+      .map((t) => {
+        const amount = round2(t.price * t.shares)
+        const feeOf = (sh: number) => (t.shares > 0 ? round2((t.fee / t.shares) * sh) : 0)
+        const gridShares = t.allocations.filter((a) => a.kind === 'grid').reduce((s, a) => s + a.shares, 0)
+        const baseSellShares = t.allocations
+          .filter((a) => a.kind === 'base-sell' || a.kind === 'orphan-sell')
+          .reduce((s, a) => s + a.shares, 0)
+        const swingBuyShares = t.allocations
+          .filter((a) => a.kind === 'base-swing')
+          .reduce((s, a) => s + a.shares, 0)
+        const delta = gridShares
+          ? (t.side === 'buy' ? -1 : 1) * (round2(t.price * gridShares) + feeOf(gridShares))
+          : 0
+        const baseDelta = baseSellShares
+          ? round2(t.price * baseSellShares) - feeOf(baseSellShares)
+          : swingBuyShares
+            ? -(round2(t.price * swingBuyShares) + feeOf(swingBuyShares))
+            : 0
+        return { ...t, amount, delta, baseDelta }
+      })
+  }, [matched.ledgerTrades])
 
   const realized = matched.realizedByCode
 
-  /* 持仓拆分：底仓 vs 网格（底仓不参与网格循环，口径必须分开看） */
+  /* 持仓拆分：底仓 / 小网 / 大网（由唯一真相账本按总持仓守恒推导） */
   const positions = useMemo(() => {
-    const agg = (code: string, net: NetKind) => {
-      const lots = matched.openLots.filter((l) => l.code === code && l.net === net)
-      return {
-        shares: lots.reduce((s, l) => s + l.shares, 0),
-        cost: round2(lots.reduce((s, l) => s + l.cost, 0)),
-      }
-    }
     return strategy.plans
       .filter((p) => p.enabled)
       .map((p) => {
         const meta = ETF_MAP[p.code]
-        const base = agg(p.code, 'base')
-        const sm = agg(p.code, 'small')
-        const lg = agg(p.code, 'large')
-        const grid = { shares: sm.shares + lg.shares, cost: round2(sm.cost + lg.cost) }
+        const ps = matched.positionsByCode[p.code] ?? {
+          code: p.code,
+          totalShares: 0,
+          baseShares: 0,
+          smallShares: 0,
+          largeShares: 0,
+          gridShares: 0,
+          baseCost: 0,
+          smallCost: 0,
+          largeCost: 0,
+          gridCost: 0,
+          initialBaseCost: 0,
+          conserved: true,
+        }
+        const base = { shares: ps.baseShares, cost: ps.baseCost }
+        const grid = { shares: ps.gridShares, cost: ps.gridCost }
         const px = meta?.refPrice ?? 0
-        const mv = round2((base.shares + grid.shares) * px)
+        const mv = round2(ps.totalShares * px)
         const target = livePortfolio.etfs.find((e) => e.code === p.code)?.baseShares ?? 0
+        const anomaly = matched.anomalies.find((a) => a.code === p.code)
         return {
           code: p.code,
           name: meta?.shortName ?? p.code,
           px,
           base,
           grid,
+          smallShares: ps.smallShares,
+          largeShares: ps.largeShares,
+          totalShares: ps.totalShares,
+          initialBaseCost: ps.initialBaseCost,
+          conserved: ps.conserved,
+          anomaly,
           mv,
-          pnl: round2(mv - base.cost - grid.cost),
+          pnl: round2(mv - ps.baseCost - ps.gridCost),
+          recycled: matched.baseRecycledCash[p.code] ?? 0,
           target,
-          ready: target > 0 ? Math.min(1, base.shares / target) : 0,
+          ready: target > 0 ? Math.min(1, Math.max(0, base.shares) / target) : 0,
         }
       })
-  }, [strategy.plans, matched.openLots, livePortfolio])
+  }, [strategy.plans, matched, livePortfolio])
 
   /* ---------- 全局筛选（吸顶「全部 / 某只 ETF」）：持仓拆分 / 交易流水 / 自动配对同步只看这一只 ---------- */
   const filterCode = livePortfolio.etfs.some((e) => e.code === ui.activeCode) ? ui.activeCode : ''
@@ -394,6 +368,25 @@ export default function LedgerPage() {
     }
   }, [autoSync.autoOnOpen, syncFiveMin, toast])
 
+  const doExportBackup = () => {
+    const r = downloadBackup()
+    toast.show(`已导出备份 ${r.filename}（${r.plans} 个标的 · ${r.trades} 笔流水）`)
+  }
+
+  const doImportBackup = async (f: File) => {
+    try {
+      const b = parseBackup(await f.text())
+      const ok = window.confirm(
+        `确认导入备份并覆盖当前工作区？\n\n备份时间：${new Date(b.exportedAt).toLocaleString('zh-CN')}\n包含 ${b.strategy.plans.length} 个标的、${b.trades.length} 笔流水。\n\n当前本地数据将被替换，建议先导出一份当前备份。`,
+      )
+      if (!ok) return
+      applyBackup(b)
+      window.location.reload()
+    } catch (e: any) {
+      toast.show(`导入失败：${e?.message ?? e}`)
+    }
+  }
+
   const openCalibrate = () => {
     const init: Record<string, string> = {}
     for (const e of livePortfolio.etfs) init[e.code] = String(openSharesMap[e.code] ?? 0)
@@ -401,7 +394,7 @@ export default function LedgerPage() {
     setCalOpen(true)
   }
 
-  const openEdit = (t: Trade) => {
+  const openEdit = (t: LedgerTrade) => {
     setEditing(t)
     setEditForm({
       price: t.price,
@@ -783,35 +776,27 @@ export default function LedgerPage() {
               ；每只标的分开记录最后回放时间，只增量回放更新的分钟柱；多日未打开时自动补更早的 5m 缺口，按时间顺序完整遍历，不重复记账、不漏柱。
             </div>
             <div>
-              实盘校准边界：月底可用券商交割单 CSV「导入交割单」一键抹平极端秒级插针/滑点误差；单笔误差点流水行尾 ✏️ 校对成交价 / 份数 / 手续费 / 时间。
+              实盘校准边界：月底核对券商对账单时，点流水行尾 ✏️ 校对成交价 / 份数 / 手续费 / 时间（或删除误判流水），全账本立即按时间升序重算；换机用左下角「导出备份 / 导入备份（JSON）」完整转移工作区。
             </div>
           </div>
         )}
       </Card>
 
-      {/* 持仓拆分：底仓 vs 网格（随吸顶筛选只看某只或全部） */}
+      {/* 唯一真相：真实总持仓守恒 + 底仓 / 小网 / 大网联动拆分 */}
       <Card pad={false}>
         <div className="px-3.5 pt-3 pb-2">
           <SectionHeader
-            title="持仓拆分：底仓 / 网格"
+            title="真实持仓守恒（底仓 / 小网 / 大网）"
             sub={
               filterCode
-                ? `仅看 ${filterCode} · 底仓是向上卖出档的货源、不参与网格循环；网格持仓才是共用池占用`
-                : '底仓是向上卖出档的货源、不参与网格循环；网格持仓才是共用池占用'
+                ? `仅看 ${filterCode} · 底仓 + 小网 + 大网 ≡ 实际总持仓（Σ买入 − Σ卖出），卖出自动跨归属扣减`
+                : '底仓 + 小网 + 大网 ≡ 实际总持仓（Σ买入 − Σ卖出），卖出自动跨归属扣减'
             }
-            icon={<Wallet size={14} />}
+            icon={<ShieldCheck size={14} />}
             right={
               <span className="text-[10.5px] muted num">
-                合计市值 ¥
-                {money(
-                  shownPositions.reduce((s, p) => s + p.mv, 0),
-                  0,
-                )}{' '}
-                · 浮盈{' '}
-                <span style={{ color: shownPositions.reduce((s, p) => s + p.pnl, 0) >= 0 ? 'var(--up)' : 'var(--down)' }}>
-                  {shownPositions.reduce((s, p) => s + p.pnl, 0) >= 0 ? '+' : '-'}¥
-                  {money(Math.abs(shownPositions.reduce((s, p) => s + p.pnl, 0)), 0)}
-                </span>
+                合计市值 ¥{money(shownPositions.reduce((s, p) => s + p.mv, 0), 0)} · 底仓回笼现金 ¥
+                {money(shownPositions.reduce((s, p) => s + p.recycled, 0), 2)}
               </span>
             }
           />
@@ -822,13 +807,14 @@ export default function LedgerPage() {
               <tr>
                 <th>标的</th>
                 <th>现价</th>
+                <th>实际总持仓</th>
                 <th>底仓份数</th>
-                <th>底仓成本</th>
-                <th>网格份数</th>
-                <th>网格成本</th>
+                <th>小网</th>
+                <th>大网</th>
                 <th>合计市值</th>
                 <th>浮盈</th>
-                <th>底仓建仓进度</th>
+                <th>底仓市值（初始 → 当前）</th>
+                <th>底仓回笼现金</th>
               </tr>
             </thead>
             <tbody>
@@ -839,41 +825,46 @@ export default function LedgerPage() {
                     <span className="muted text-[11px]">{p.name}</span>
                   </td>
                   <td className="num">{p.px.toFixed(3)}</td>
-                  <td className="num" style={{ color: 'var(--base)', fontWeight: 600 }}>
+                  <td className="num font-semibold">
+                    {p.totalShares.toLocaleString()}
+                    <span
+                      className="ml-1 text-[10px]"
+                      style={{ color: p.conserved && !p.anomaly ? 'var(--cash)' : 'var(--danger)' }}
+                      title="底仓 + 小网 + 大网 = 实际总持仓"
+                    >
+                      {p.conserved && !p.anomaly ? '守恒 ✓' : '⚠️'}
+                    </span>
+                  </td>
+                  <td
+                    className="num"
+                    style={{ color: p.base.shares < 0 ? 'var(--danger)' : 'var(--base)', fontWeight: 600 }}
+                  >
                     {p.base.shares.toLocaleString()}
                   </td>
-                  <td className="num">¥{money(p.base.cost, 2)}</td>
-                  <td className="num">
-                    {p.grid.shares.toLocaleString()}
-                    <span className="muted text-[10px]"> （含小/大网）</span>
+                  <td className="num" style={{ color: 'var(--small)' }}>
+                    {p.smallShares.toLocaleString()}
                   </td>
-                  <td className="num">¥{money(p.grid.cost, 2)}</td>
+                  <td className="num" style={{ color: 'var(--large)' }}>
+                    {p.largeShares.toLocaleString()}
+                  </td>
                   <td className="num">¥{money(p.mv, 2)}</td>
                   <td className="num" style={{ color: p.pnl >= 0 ? 'var(--up)' : 'var(--down)' }}>
                     {p.pnl >= 0 ? '+' : '-'}¥{money(Math.abs(p.pnl), 2)}
                   </td>
-                  <td>
-                    <div className="flex items-center gap-1.5">
-                      <div className="h-1.5 w-16 rounded-full overflow-hidden" style={{ background: 'var(--hover)' }}>
-                        <div
-                          className="h-full rounded-full"
-                          style={{
-                            width: `${(p.ready * 100).toFixed(0)}%`,
-                            background: p.ready >= 1 ? 'var(--cash)' : 'var(--base)',
-                          }}
-                        />
-                      </div>
-                      <span className="num text-[10.5px] muted">
-                        {p.base.shares.toLocaleString()} / {p.target.toLocaleString()}
-                        {p.ready >= 1 ? ' ✓' : ''}
-                      </span>
+                  <td className="num text-[10.5px]">
+                    ¥{money(p.initialBaseCost, 0)} → ¥{money(Math.max(0, p.base.shares) * p.px, 0)}
+                    <div className="muted">
+                      建仓 {p.base.shares.toLocaleString()} / {p.target.toLocaleString()}
                     </div>
+                  </td>
+                  <td className="num" style={{ color: p.recycled > 0 ? 'var(--cash)' : 'var(--muted)' }}>
+                    ¥{money(p.recycled, 2)}
                   </td>
                 </tr>
               ))}
               {!shownPositions.length && (
                 <tr>
-                  <td colSpan={9} className="text-center muted py-6">
+                  <td colSpan={10} className="text-center muted py-6">
                     {filterCode ? `${filterCode} 暂无持仓记录，可切回「全部」查看` : '还没有启用的标的'}
                   </td>
                 </tr>
@@ -881,8 +872,23 @@ export default function LedgerPage() {
             </tbody>
           </table>
         </div>
-        <div className="px-3.5 py-2 text-[10.5px] muted" style={{ borderTop: '1px solid var(--border)' }}>
-          底仓份数只统计归属为「底仓」的流水；未记入前这里显示 0 份。底仓买入可在「记一笔」或「网格清单 → 第 0 步」录入。
+        {matched.anomalies.length > 0 && (
+          <div
+            className="px-3.5 py-2 text-[11px] flex items-start gap-1.5"
+            style={{ background: 'var(--danger-bg, rgba(239,68,68,0.10))', color: 'var(--danger)', borderTop: '1px solid rgba(239,68,68,0.35)' }}
+          >
+            <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+            <div>
+              {matched.anomalies
+                .filter((a) => !filterCode || a.code === filterCode)
+                .map((a) => `${a.code}：⚠️ 缺少前期买入记录（请补录底仓）${a.missingBuyShares.toLocaleString()} 份`)
+                .join('；')}
+              。卖出已按底仓超卖标红保留，补录早期买入后会自动配对修正。
+            </div>
+          </div>
+        )}
+        <div className="px-3.5 py-2 text-[10.5px] muted leading-relaxed" style={{ borderTop: '1px solid var(--border)' }}>
+          账本铁律：总持仓 = Σ买入 − Σ卖出，底仓 + 小网 + 大网严格等于总持仓。卖出优先配对小/大网未平买入（触发价最接近、其次 FIFO），网格不足自动扣减底仓并生成「底仓高抛（待低吸回补）」；底仓回笼现金独立于共用池，不混入网内利润。
         </div>
       </Card>
 
@@ -898,9 +904,9 @@ export default function LedgerPage() {
           icon={<BookOpen size={14} />}
           right={
             <>
-              <button className="btn h-7" onClick={() => setImportOpen(true)}>
-                <FileUp size={12} /> 导入交割单
-              </button>
+              <Badge color="var(--cash)" bg="var(--cash-bg)">
+                <CheckCircle2 size={11} className="inline mr-1 -mt-[1px]" /> 已实时联动重算
+              </Badge>
               <button
                 className="btn btn-primary h-7"
                 onClick={() => {
@@ -914,7 +920,7 @@ export default function LedgerPage() {
                 <button
                   className="btn h-7 px-2"
                   onClick={() => setMoreOpen((v) => !v)}
-                  title="更多操作（载入演示流水 / 清空全部流水）"
+                  title="更多操作（备份 / 恢复 / 演示流水 / 清空）"
                   aria-expanded={moreOpen}
                 >
                   <MoreHorizontal size={14} /> 更多
@@ -923,7 +929,7 @@ export default function LedgerPage() {
                   <>
                     <div className="fixed inset-0 z-40" onClick={() => setMoreOpen(false)} />
                     <div
-                      className="absolute right-0 top-full mt-1 z-50 w-[172px] rounded-[8px] p-1"
+                      className="absolute right-0 top-full mt-1 z-50 w-[188px] rounded-[8px] p-1"
                       style={{
                         background: 'var(--card)',
                         border: '1px solid var(--border)',
@@ -935,9 +941,30 @@ export default function LedgerPage() {
                         style={{ color: 'var(--text)' }}
                         onClick={() => {
                           setMoreOpen(false)
+                          doExportBackup()
+                        }}
+                      >
+                        <Download size={12} /> 导出备份（JSON）
+                      </button>
+                      <button
+                        className="w-full flex items-center gap-2 px-2 h-8 rounded-[6px] text-[11.5px] text-left hover:opacity-75"
+                        style={{ color: 'var(--text)' }}
+                        onClick={() => {
+                          setMoreOpen(false)
+                          backupRef.current?.click()
+                        }}
+                      >
+                        <Upload size={12} /> 导入备份（JSON）
+                      </button>
+                      <div style={{ borderTop: '1px solid var(--border)' }} className="my-1" />
+                      <button
+                        className="w-full flex items-center gap-2 px-2 h-8 rounded-[6px] text-[11.5px] text-left hover:opacity-75"
+                        style={{ color: 'var(--text)' }}
+                        onClick={() => {
+                          setMoreOpen(false)
                           if (
                             !window.confirm(
-                              '载入演示流水会写入约 15 笔「示例成交」，用于预览配对与池子流转效果。\n\n真实策略不需要它：实盘流水只由「记一笔」或「导入交割单」产生。\n\n继续载入？',
+                              '载入演示流水会写入约 15 笔「示例成交」，用于预览配对与池子流转效果。\n\n真实策略不需要它：实盘流水由「记一笔」或 1m 自动记账产生。\n\n继续载入？',
                             )
                           )
                             return
@@ -969,6 +996,17 @@ export default function LedgerPage() {
                   </>
                 )}
               </div>
+              <input
+                ref={backupRef}
+                type="file"
+                accept="application/json,.json"
+                className="hidden"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0]
+                  e.target.value = ''
+                  if (f) await doImportBackup(f)
+                }}
+              />
             </>
           }
         />
@@ -999,10 +1037,26 @@ export default function LedgerPage() {
                     <span className="mono">{t.code}</span>{' '}
                     <span className="muted text-[11px]">{ETF_MAP[t.code]?.shortName}</span>
                   </td>
-                  <td>
-                    <Badge color={NET_COLOR[t.net]} bg={`${NET_COLOR[t.net]}18`}>
-                      {NET_LABEL[t.net]}
+                  <td title={t.reason || t.note}>
+                    <Badge color={NET_COLOR[t.resolvedNet]} bg={`${NET_COLOR[t.resolvedNet]}18`}>
+                      {NET_LABEL[t.resolvedNet]}
                     </Badge>
+                    {t.inputNet === 'auto' && (
+                      <span
+                        className="ml-1 text-[9px]"
+                        style={{ color: 'var(--cash)' }}
+                        title={t.reason || '自动识别归属'}
+                      >
+                        自动
+                      </span>
+                    )}
+                    {t.allocations.length > 1 && (
+                      <div className="text-[9px] mt-0.5 muted num">
+                        {t.allocations
+                          .map((a) => `${NET_LABEL[a.net]} ${a.shares.toLocaleString()}`)
+                          .join(' + ')}
+                      </div>
+                    )}
                     {t.source && SOURCE_LABEL[t.source] && (
                       <div
                         className="text-[9px] mt-0.5"
@@ -1025,10 +1079,16 @@ export default function LedgerPage() {
                   <td className="num">{t.shares.toLocaleString()}</td>
                   <td className="num">¥{money(t.amount, 2)}</td>
                   <td className="num muted">{t.fee.toFixed(2)}</td>
-                  <td className="num" style={{ color: t.delta > 0 ? 'var(--cash)' : t.delta < 0 ? 'var(--muted)' : 'var(--muted)' }}>
-                    {t.net === 'base' && t.source !== 'auto'
-                      ? '—'
-                      : `${t.delta >= 0 ? '+' : '−'}¥${money(Math.abs(t.delta), 2)}`}
+                  <td
+                    className="num"
+                    title={t.reason || '网格买卖计入共用池；底仓高抛/回补计入底仓回笼现金'}
+                    style={{ color: t.delta > 0 ? 'var(--cash)' : t.delta < 0 ? 'var(--muted)' : 'var(--warn)' }}
+                  >
+                    {t.delta !== 0
+                      ? `${t.delta >= 0 ? '+' : '−'}¥${money(Math.abs(t.delta), 2)}`
+                      : t.baseDelta !== 0
+                        ? `底仓 ${t.baseDelta >= 0 ? '+' : '−'}¥${money(Math.abs(t.baseDelta), 2)}`
+                        : '—'}
                   </td>
                   <td>
                     <div className="flex items-center gap-0.5">
@@ -1064,8 +1124,8 @@ export default function LedgerPage() {
               title="自动配对结果（一买一卖 = 一个波段）"
               sub={
                 filterCode
-                  ? `仅看 ${filterCode} · 同一标的、同一归属内按时间 FIFO 匹配，净盈亏已扣双边手续费`
-                  : '同一标的、同一归属内按时间 FIFO 匹配，净盈亏已扣双边手续费'
+                  ? `仅看 ${filterCode} · 网格卖出按触发价最接近、其次 FIFO 自动配对平仓，净盈亏已扣双边手续费`
+                  : '网格卖出按触发价最接近、其次 FIFO 自动配对平仓，净盈亏已扣双边手续费'
               }
               icon={<Wallet size={14} />}
             />
@@ -1161,13 +1221,15 @@ export default function LedgerPage() {
           </Card>
 
           <Card>
-            <SectionHeader title="池的进出" sub="买入扣池 / 卖出本金+利润回流" icon={<Wallet size={14} />} />
+            <SectionHeader title="池的进出" sub="网格买入扣池 / 卖出本金+利润回流" icon={<Wallet size={14} />} />
             <div className="grid grid-cols-2 gap-2">
               {[
                 { l: '累计流入', v: poolFlows.filter((f) => f.delta > 0).reduce((s, f) => s + f.delta, 0), c: 'var(--cash)' },
                 { l: '累计流出', v: poolFlows.filter((f) => f.delta < 0).reduce((s, f) => s + f.delta, 0), c: 'var(--muted)' },
                 { l: '池内净变动', v: poolFlows.reduce((s, f) => s + f.delta, 0), c: 'var(--text)' },
-                { l: '已实现总利润', v: matched.realizedProfit, c: 'var(--up)' },
+                { l: '已实现网格利润', v: matched.realizedProfit, c: 'var(--up)' },
+                { l: '底仓回笼现金', v: kpi.baseRecycledCash, c: 'var(--base)' },
+                { l: '总资产', v: kpi.totalAssets, c: 'var(--text)' },
               ].map((x) => (
                 <div key={x.l} className="px-2 py-1.5 rounded-[6px]" style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}>
                   <div className="text-[10px] muted">{x.l}</div>
@@ -1178,11 +1240,83 @@ export default function LedgerPage() {
               ))}
             </div>
             <div className="text-[10px] muted mt-2 leading-relaxed">
-              提示：池余额 = 池总量 + 已实现利润 − 各标的未平买入占用。未平批次越多，可用现金越少。
+              池余额 = 池总量 + 已实现网格利润 − 网格未平买入占用。总资产 = 持仓市值 ¥{money(kpi.openMarketValue, 2)} + 共用池可用 ¥{money(kpi.poolAvailable, 2)} + 底仓回笼 ¥{money(kpi.baseRecycledCash, 2)}。
             </div>
           </Card>
         </div>
       </div>
+
+      {/* 底仓高抛（待低吸回补）与波段结算 */}
+      <Card pad={false}>
+        <div className="px-3.5 pt-3 pb-2">
+          <SectionHeader
+            title="底仓高抛（待低吸回补）"
+            sub="网格不足时自动扣减底仓生成；后续买入优先配对成完整波段，恢复底仓并结算净赚（不混入网内利润）"
+            icon={<ArrowUpRight size={14} />}
+            right={
+              <span className="text-[10.5px] muted num">
+                待回补 {matched.baseHighSells.filter((h) => h.status !== 'closed').reduce((s, h) => s + h.remainingShares, 0).toLocaleString()} 份 ·
+                波段净赚 {matched.baseSwingMatches.reduce((s, m) => s + m.netProfit, 0) >= 0 ? '+' : '−'}¥
+                {money(Math.abs(matched.baseSwingMatches.reduce((s, m) => s + m.netProfit, 0)), 2)}
+              </span>
+            }
+          />
+        </div>
+        <div className="overflow-auto" style={{ maxHeight: 260 }}>
+          <table className="grid-table">
+            <thead>
+              <tr>
+                <th>高抛时间</th>
+                <th>标的</th>
+                <th>卖出价</th>
+                <th>卖出份数</th>
+                <th>剩余待回补</th>
+                <th>回笼现金</th>
+                <th>回补明细</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              {[...matched.baseHighSells]
+                .filter((h) => !filterCode || h.code === filterCode)
+                .reverse()
+                .map((h) => (
+                  <tr key={h.id}>
+                    <td className="muted num" style={{ fontSize: 11 }}>
+                      {new Date(h.sellTime).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                    </td>
+                    <td className="mono">{h.code}</td>
+                    <td className="num">{h.sellPrice.toFixed(3)}</td>
+                    <td className="num">{h.shares.toLocaleString()}</td>
+                    <td className="num" style={{ color: h.remainingShares > 0 ? 'var(--warn)' : 'var(--muted)' }}>
+                      {h.remainingShares.toLocaleString()}
+                    </td>
+                    <td className="num">¥{money(h.proceeds, 2)}</td>
+                    <td className="num text-[10.5px]">
+                      {h.buybacks.length
+                        ? h.buybacks
+                            .map((b) => `@${b.price.toFixed(3)}×${b.shares.toLocaleString()}（${b.netProfit >= 0 ? '+' : '−'}¥${money(Math.abs(b.netProfit), 2)}）`)
+                            .join('；')
+                        : '—'}
+                    </td>
+                    <td>
+                      <Badge color={h.status === 'closed' ? 'var(--cash)' : 'var(--warn)'} bg={h.status === 'closed' ? 'var(--cash-bg)' : 'var(--large-bg)'}>
+                        {h.status === 'closed' ? '已回补' : h.status === 'partial' ? '部分回补' : '待低吸回补'}
+                      </Badge>
+                    </td>
+                  </tr>
+                ))}
+              {!matched.baseHighSells.filter((h) => !filterCode || h.code === filterCode).length && (
+                <tr>
+                  <td colSpan={8} className="text-center muted py-6">
+                    暂无底仓高抛记录：当某笔卖出超出网格未平持仓时，会自动在此生成待回补记录
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </Card>
 
       {/* ===== 记一笔 ===== */}
       <Modal
@@ -1207,7 +1341,7 @@ export default function LedgerPage() {
                   form.side === 'buy' &&
                   syncBasePrice &&
                   Math.abs(form.price - curBase) > 1e-4
-                addTrade({
+                const impact = addTrade({
                   code: form.code,
                   net: form.net,
                   side: form.side,
@@ -1220,8 +1354,8 @@ export default function LedgerPage() {
                 setOpen(false)
                 toast.show(
                   doSync
-                    ? `已记账，并同步网格基准价 ${curBase.toFixed(3)} → ${form.price.toFixed(3)}（历史流水不变）`
-                    : '已记账',
+                    ? `${impact}；并同步网格基准价 ${curBase.toFixed(3)} → ${form.price.toFixed(3)}`
+                    : impact,
                 )
               }}
             >
@@ -1237,18 +1371,26 @@ export default function LedgerPage() {
             onChange={(v) => setForm({ ...form, code: v, price: ETF_MAP[v]?.refPrice ?? form.price })}
             options={codes.map((c) => ({ value: c, label: `${c} ${ETF_MAP[c].shortName}` }))}
           />
-          <div>
-            <label className="label">归属</label>
+          <div className="col-span-2">
+            <label className="label">归属（默认自动识别）</label>
             <Segmented
               size="md"
               value={form.net}
               options={[
+                { value: 'auto', label: '自动识别（推荐）', color: 'var(--cash)' },
                 { value: 'base', label: '底仓', color: 'var(--base)' },
                 { value: 'small', label: '小网', color: 'var(--small)' },
                 { value: 'large', label: '大网', color: 'var(--large)' },
               ]}
-              onChange={(v) => setForm({ ...form, net: v as NetKind })}
+              onChange={(v) => setForm({ ...form, net: v as TradeNet })}
             />
+            <div className="text-[10px] muted mt-1 leading-relaxed">
+              {form.net === 'auto'
+                ? form.side === 'sell'
+                  ? '卖出优先匹配小/大网未平买入（触发价最接近 → FIFO），本金+净利回流共用池；网格不足自动扣减底仓并生成「底仓高抛（待低吸回补）」。'
+                  : '买入先与此前底仓高抛配对回补，其余按成交价贴近的网格档位自动归类，未匹配则归入底仓（不占共用池）。'
+                : `手动指定「${form.net === 'base' ? '底仓' : form.net === 'small' ? '小网' : '大网'}」作为优先归属；总持仓守恒与跨归属自动扣减仍严格生效。`}
+            </div>
           </div>
           <div>
             <label className="label">方向</label>
@@ -1345,103 +1487,6 @@ export default function LedgerPage() {
         )}
       </Modal>
 
-      {/* ===== 导入交割单 ===== */}
-      <Modal
-        open={importOpen}
-        onClose={() => setImportOpen(false)}
-        title="导入券商交割单 CSV"
-        width={720}
-        footer={
-          <>
-            <button className="btn" onClick={() => setImportOpen(false)}>
-              取消
-            </button>
-            <button
-              className="btn btn-primary"
-              disabled={!parsed.filter((p) => !p.error).length}
-              onClick={() => {
-                parsed
-                  .filter((p) => !p.error)
-                  .forEach((p) => {
-                    const { raw, error, ...rest } = p
-                    addTrade({ ...rest, source: 'import' })
-                  })
-                toast.show(`已导入 ${parsed.filter((p) => !p.error).length} 笔`)
-                setImportOpen(false)
-                setParsed([])
-              }}
-            >
-              导入 {parsed.filter((p) => !p.error).length} 笔
-            </button>
-          </>
-        }
-      >
-        <div
-          className="rounded-[7px] p-2.5 mb-3 text-[11px] muted leading-relaxed"
-          style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
-        >
-          支持表头：时间/日期、代码、买卖/方向、成交价、数量、手续费（顺序不限，逗号或制表符分隔）。
-          <br />
-          成交价缺失或代码不识别将被跳过。导入后归属默认记为「小网」，可在流水表中据此核对后自行调整策略。
-        </div>
-        <input
-          ref={fileRef}
-          type="file"
-          accept=".csv,.txt"
-          className="hidden"
-          onChange={async (e) => {
-            const f = e.target.files?.[0]
-            if (!f) return
-            const text = await f.text()
-            setParsed(parseBrokerCsv(text))
-          }}
-        />
-        <button className="btn" onClick={() => fileRef.current?.click()}>
-          <FileUp size={12} /> 选择 CSV 文件
-        </button>
-
-        {parsed.length > 0 && (
-          <div className="mt-3 overflow-auto" style={{ maxHeight: 280 }}>
-            <table className="grid-table">
-              <thead>
-                <tr>
-                  <th>时间</th>
-                  <th>代码</th>
-                  <th>方向</th>
-                  <th>价格</th>
-                  <th>份数</th>
-                  <th>手续费</th>
-                  <th>校验</th>
-                </tr>
-              </thead>
-              <tbody>
-                {parsed.map((p, i) => (
-                  <tr key={i}>
-                    <td className="num" style={{ fontSize: 11 }}>
-                      {new Date(p.time).toLocaleDateString('zh-CN')}
-                    </td>
-                    <td className="mono">{p.code}</td>
-                    <td style={{ color: p.side === 'buy' ? 'var(--up)' : 'var(--down)' }}>
-                      {p.side === 'buy' ? '买入' : '卖出'}
-                    </td>
-                    <td className="num">{p.price.toFixed(3)}</td>
-                    <td className="num">{p.shares}</td>
-                    <td className="num">{p.fee.toFixed(2)}</td>
-                    <td>
-                      {p.error ? (
-                        <span style={{ color: 'var(--danger)', fontSize: 11 }}>{p.error}</span>
-                      ) : (
-                        <span style={{ color: 'var(--cash)', fontSize: 11 }}>OK</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Modal>
-
       {/* ===== 修改单笔流水（自动记账误判修正） ===== */}
       <Modal
         open={!!editing}
@@ -1457,7 +1502,7 @@ export default function LedgerPage() {
               onClick={() => {
                 if (!editing) return
                 const t = new Date(editForm.time)
-                updateTrade(editing.id, {
+                const impact = updateTrade(editing.id, {
                   price: editForm.price,
                   shares: Math.round(editForm.shares),
                   fee: editForm.fee,
@@ -1465,7 +1510,7 @@ export default function LedgerPage() {
                   note: editForm.note,
                 })
                 setEditing(null)
-                toast.show('已保存修改，配对与池子已按新数据重算')
+                toast.show(impact ? `已保存修改 · ${impact}` : '已保存修改，全账本已实时联动重算')
               }}
             >
               保存修改
@@ -1480,7 +1525,7 @@ export default function LedgerPage() {
               style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
             >
               <span className="mono">{editing.code}</span> {ETF_MAP[editing.code]?.shortName} ·{' '}
-              {NET_LABEL[editing.net]} · {editing.side === 'buy' ? '买入' : '卖出'}
+              {editing.inputNet === 'auto' ? '自动识别' : NET_LABEL[editing.resolvedNet]} · {editing.side === 'buy' ? '买入' : '卖出'}
               {editing.source === 'auto' && (
                 <Badge color="var(--small)" bg="rgba(99,102,241,0.12)">
                   自动同步 (1m K线)

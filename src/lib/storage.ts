@@ -2,6 +2,7 @@ import type { AutoSyncState, DataPort, PoolSnapshot, Strategy, Trade } from '../
 import { makePlan } from './engine'
 import { CLASSIC_TEMPLATE } from './demoData'
 import { allocatePlans } from './allocate'
+import { matchTrades } from './trade'
 
 const K_STRATEGY = 'etf-grid-lab:strategy:v1'
 const K_TRADES = 'etf-grid-lab:trades:v1'
@@ -61,7 +62,25 @@ export const storage = {
       const raw = localStorage.getItem(K_TRADES)
       if (!raw) return []
       const arr = JSON.parse(raw) as Trade[]
-      return Array.isArray(arr) ? arr : []
+      if (!Array.isArray(arr)) return []
+      // 一次性旧流水迁移 + 每次加载都用唯一真相账本全量重算（不改写原始成交，只补齐缺失字段）
+      if (localStorage.getItem('etf-grid-lab:ledger-version') !== '2') {
+        const migrated = arr.map((t, i) => ({
+          ...t,
+          id: t.id || `legacy-${i}`,
+          net: t.net ?? 'auto',
+          fee: Number(t.fee) || 0,
+          source: t.source ?? 'manual',
+          time: typeof t.time === 'string' && Number.isFinite(Date.parse(t.time)) ? t.time : new Date().toISOString(),
+        }))
+        matchTrades(migrated)
+        localStorage.setItem(K_TRADES, JSON.stringify(migrated))
+        localStorage.setItem('etf-grid-lab:ledger-version', '2')
+        return migrated
+      }
+      // 即使已是新版本，也跑一次纯函数引擎校验/预热联动结果
+      matchTrades(arr)
+      return arr
     } catch {
       return []
     }

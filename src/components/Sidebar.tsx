@@ -1,6 +1,7 @@
+import { useRef } from 'react'
 import {
-  Boxes,
   CandlestickChart,
+  Download,
   LayoutGrid,
   Lock,
   Moon,
@@ -10,10 +11,12 @@ import {
   Settings2,
   Sun,
   Unlock,
+  Upload,
   Wallet,
 } from 'lucide-react'
 import { useStore, type PageKey } from '../store'
 import { money } from '../lib/fee'
+import { applyBackup, downloadBackup, parseBackup } from '../lib/backup'
 import { LogoMark } from './Logo'
 
 const NAV: { key: PageKey; label: string; icon: typeof LayoutGrid; hint: string }[] = [
@@ -25,6 +28,7 @@ const NAV: { key: PageKey; label: string; icon: typeof LayoutGrid; hint: string 
 
 export function Sidebar() {
   const { ui, setUi, pool, kpi, strategy, resetAll, toggleFocusLock } = useStore()
+  const backupRef = useRef<HTMLInputElement>(null)
   const locked = ui.focusLock
   /** 锁定实盘 / 专注记账：隐藏配置页入口；解锁需一次简洁确认 */
   const nav = locked ? NAV.filter((n) => n.key === 'ledger' || n.key === 'chart') : NAV
@@ -144,6 +148,46 @@ export function Sidebar() {
         >
           {ui.theme === 'dark' ? <Sun size={13} /> : <Moon size={13} />}
           {ui.theme === 'dark' ? '浅色（日常复盘）' : '深色（盯盘沉浸）'}
+        </button>
+        <div className="my-1" style={{ borderTop: '1px solid var(--border)' }} />
+        <button
+          className="w-full flex items-center gap-2 px-2.5 h-8 rounded-[6px] text-[11.5px] muted hover:opacity-80"
+          onClick={() => {
+            const r = downloadBackup()
+            alert(`已导出备份：${r.filename}\n包含 ${r.plans} 个标的配置、${r.trades} 笔流水及全部个人设置。`)
+          }}
+          title="把策略、费率、锁定状态、共用池与全部交易流水打包为 JSON 下载"
+        >
+          <Download size={13} /> 导出备份（JSON）
+        </button>
+        <input
+          ref={backupRef}
+          type="file"
+          accept="application/json,.json"
+          className="hidden"
+          onChange={async (e) => {
+            const f = e.target.files?.[0]
+            e.target.value = ''
+            if (!f) return
+            try {
+              const b = parseBackup(await f.text())
+              const ok = window.confirm(
+                `确认导入备份并覆盖当前工作区？\n\n备份时间：${new Date(b.exportedAt).toLocaleString('zh-CN')}\n包含 ${b.strategy.plans.length} 个标的、${b.trades.length} 笔流水。\n\n当前本地数据将被替换（覆盖后自动重算全账本），建议先导出一份当前备份。`,
+              )
+              if (!ok) return
+              applyBackup(b)
+              window.location.reload()
+            } catch (err: any) {
+              alert(`导入失败：${err?.message ?? err}`)
+            }
+          }}
+        />
+        <button
+          className="w-full flex items-center gap-2 px-2.5 h-8 rounded-[6px] text-[11.5px] muted hover:opacity-80"
+          onClick={() => backupRef.current?.click()}
+          title="上传之前导出的 JSON 备份，完整恢复工作区（带确认提示）"
+        >
+          <Upload size={13} /> 导入备份（JSON）
         </button>
         {!locked && (
           <button

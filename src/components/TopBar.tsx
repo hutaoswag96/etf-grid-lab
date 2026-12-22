@@ -97,15 +97,26 @@ export function KpiCards() {
   const profit = kpi.realizedProfit
   const profitUp = profit >= 0
   const poolRows = Object.entries(pool.byCode)
+  // 统一分母：各标的占比 = 该标的占用 / 共用池总量；用最大项吸收四舍五入残差，保证小标签之和严格等于顶部总占用
+  const r1 = (v: number) => Math.round(v * 10) / 10
+  const totalUsagePct = r1(pool.poolTotal > 0 ? (pool.occupiedTotal / pool.poolTotal) * 100 : 0)
+  const sharePcts = poolRows.map(([code, s]) => ({
+    code,
+    pct: r1(pool.poolTotal > 0 ? (s.occupied / pool.poolTotal) * 100 : 0),
+  }))
+  const residual = r1(totalUsagePct - sharePcts.reduce((s, x) => s + x.pct, 0))
+  if (residual !== 0 && sharePcts.length) {
+    const biggest = sharePcts.reduce((a, b) => (b.pct > a.pct ? b : a))
+    biggest.pct = r1(biggest.pct + residual)
+  }
+  const shareMap = Object.fromEntries(sharePcts.map((x) => [x.code, x.pct]))
 
   const cards = [
     {
       label: strategy.capitalMode === 'shared' ? '共用池剩余可用现金' : '独立池剩余可用现金',
       value: `¥${money(kpi.poolAvailable, 2)}`,
       color: 'var(--cash)',
-      sub: `${strategy.capitalMode === 'shared' ? '池总量' : '各池合计'} ¥${money(pool.poolTotal, 0)} · 占用 ${(
-        kpi.poolUsage * 100
-      ).toFixed(1)}%`,
+      sub: `${strategy.capitalMode === 'shared' ? '池总量' : '各池合计'} ¥${money(pool.poolTotal, 0)} · 占用 ${totalUsagePct.toFixed(1)}%`,
       bar: kpi.poolUsage,
       barColor: kpi.poolUsage > 0.85 ? 'var(--danger)' : 'var(--base)',
     },
@@ -171,7 +182,7 @@ export function KpiCards() {
                         <button
                           key={code}
                           className="inline-flex items-center gap-1 hover:opacity-75"
-                          title={`${code} ${ETF_MAP[code]?.shortName ?? ''}：占用 ${(s.usage * 100).toFixed(0)}% · ¥${money(s.occupied, 0)} / 上限 ¥${money(s.cap, 0)}`}
+                          title={`${code} ${ETF_MAP[code]?.shortName ?? ''}：占共用池 ${(shareMap[code] ?? 0).toFixed(1)}%（¥${money(s.occupied, 0)} / 池总量 ¥${money(pool.poolTotal, 0)}）· 占单标的抽水上限 ${(s.usage * 100).toFixed(0)}%`}
                           onClick={() => setUi({ activeCode: code, page: 'ledger' })}
                         >
                           <i
@@ -181,7 +192,7 @@ export function KpiCards() {
                             }}
                           />
                           <span className="mono">{code}</span>
-                          <span>{(s.usage * 100).toFixed(0)}%</span>
+                          <span>{(shareMap[code] ?? 0).toFixed(1)}%</span>
                         </button>
                       ))}
                       {!poolRows.length && <span>尚未启用任何标的</span>}
@@ -219,18 +230,24 @@ export function KpiCards() {
                     <div
                       className="h-full rounded-full transition-all"
                       style={{
-                        width: `${Math.min(100, s.usage * 100)}%`,
+                        width: `${Math.min(100, s.shareOfPool * 100)}%`,
                         background: s.usage >= 1 ? 'var(--danger)' : s.usage >= 0.9 ? 'var(--warn)' : 'var(--base)',
                       }}
                     />
                   </div>
-                  <div className="w-[150px] text-right text-[10px] muted num shrink-0">
-                    {(s.usage * 100).toFixed(0)}% · ¥{money(s.occupied, 0)}/¥{money(s.cap, 0)}
+                  <div className="w-[200px] text-right text-[10px] muted num shrink-0">
+                    占池 {(shareMap[code] ?? 0).toFixed(1)}% · ¥{money(s.occupied, 0)} / 抽水上限 {(s.usage * 100).toFixed(0)}%
                   </div>
                 </div>
               )
             })}
             {!poolRows.length && <div className="text-[10.5px] muted">尚未启用任何标的</div>}
+          </div>
+          <div className="mt-2 pt-2 text-[10px] muted num leading-relaxed" style={{ borderTop: '1px dashed var(--border)' }}>
+            口径：各标的占比分母统一为共用池总量 ¥{money(pool.poolTotal, 0)}，加总 = 顶部总占用 {totalUsagePct.toFixed(1)}%；
+            底仓高抛回笼现金 ¥{money(kpi.baseRecycledCash, 2)} 单独记账，不混入网内利润。
+            总资产 ¥{money(kpi.totalAssets, 2)} = 持仓市值 ¥{money(kpi.openMarketValue, 2)} + 共用池可用 ¥
+            {money(kpi.poolAvailable, 2)} + 底仓回笼 ¥{money(kpi.baseRecycledCash, 2)}。
           </div>
         </div>
       )}

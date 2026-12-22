@@ -192,15 +192,19 @@ export interface Strategy {
   note?: string
 }
 
-/** 交易来源：manual 手工 / auto 5分钟K线自动同步 / import CSV / demo 演示 / calibrate 持仓校准 */
+/** 交易来源：manual 手工 / auto 1分钟K线自动同步 / demo 演示 / calibrate 持仓校准；import 仅兼容历史存档 */
 export type TradeSource = 'manual' | 'auto' | 'import' | 'demo' | 'calibrate'
+
+/** 流水归属：auto=自动识别（默认），或手动指定具体口袋 */
+export type TradeNet = NetKind | 'auto'
 
 /** 实盘交易（对应表 trade） */
 export interface Trade {
   id: string
   strategyId: string
   code: string
-  net: NetKind
+  /** 录入归属；'auto' 由联动账本引擎按真实持仓自动解析 */
+  net: TradeNet
   side: Side
   price: number
   shares: number
@@ -210,6 +214,72 @@ export interface Trade {
   note?: string
   /** 来源标记（老存档无此字段按 manual 处理） */
   source?: TradeSource
+}
+
+/** 单笔流水在联动账本中的解析结果 */
+export interface LedgerTrade extends Trade {
+  /** 实际扣减/归属的口袋（auto 已解析为具体归属） */
+  resolvedNet: NetKind
+  /** 原始录入归属 */
+  inputNet: TradeNet
+  /** 本笔按份数拆分的实际归属明细 */
+  allocations: { net: NetKind; shares: number; kind: 'grid' | 'base-sell' | 'base-swing' | 'base-buy' | 'orphan-sell' }[]
+  /** 自动识别 / 跨归属扣减的原因说明 */
+  reason?: string
+}
+
+/** 底仓高抛（待低吸回补）单条记录 */
+export interface BaseHighSell {
+  id: string
+  code: string
+  sellTradeId: string
+  sellTime: string
+  sellPrice: number
+  shares: number
+  /** 剩余待回补份数 */
+  remainingShares: number
+  /** 卖出净回笼现金（扣手续费） */
+  proceeds: number
+  /** 对应的回补买入明细 */
+  buybacks: {
+    tradeId: string
+    time: string
+    price: number
+    shares: number
+    cost: number
+    grossProfit: number
+    netProfit: number
+  }[]
+  status: 'pending' | 'partial' | 'closed'
+}
+
+/** 持仓异常（先卖后买 / 缺少前期买入记录） */
+export interface LedgerAnomaly {
+  code: string
+  /** 缺少前期买入记录的份数 */
+  missingBuyShares: number
+  sellTradeIds: string[]
+  message: string
+}
+
+/** 单只标的真实总持仓守恒快照 */
+export interface PositionSummary {
+  code: string
+  /** 累计买入份数 − 累计卖出份数（绝对铁律） */
+  totalShares: number
+  baseShares: number
+  smallShares: number
+  largeShares: number
+  gridShares: number
+  /** 剩余未平批次成本 */
+  baseCost: number
+  smallCost: number
+  largeCost: number
+  gridCost: number
+  /** 累计底仓买入成本（初始建仓投入口径） */
+  initialBaseCost: number
+  /** 底仓 + 小网 + 大网 === 总持仓 */
+  conserved: boolean
 }
 
 /** 数据来源粒度：1m 精细回放 / 5m 兜底 / 实时快照 */
@@ -303,6 +373,8 @@ export interface PairMatch {
   id: string
   code: string
   net: NetKind
+  /** grid=网格买卖配对；base-swing=底仓高抛后的低吸回补波段 */
+  kind?: 'grid' | 'base-swing'
   buyTradeId: string
   sellTradeId: string
   shares: number
@@ -324,7 +396,21 @@ export interface PoolSnapshot {
   occupiedTotal: number
   realizedProfit: number
   available: number
-  byCode: Record<string, { occupied: number; cap: number; realizedProfit: number; available: number; usage: number }>
+  /** 底仓高抛回笼现金（独立于共用池，用于总资产恒等式） */
+  baseRecycledCash: number
+  byCode: Record<
+    string,
+    {
+      occupied: number
+      cap: number
+      realizedProfit: number
+      available: number
+      /** 占共用池总量（所有标的同一分母） */
+      shareOfPool: number
+      /** 占该标的单池抽水上限 */
+      usage: number
+    }
+  >
   warnings: PoolWarning[]
 }
 
