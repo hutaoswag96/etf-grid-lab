@@ -225,14 +225,29 @@ export interface AutoHeld {
   ts: number
 }
 
+/** 向上高抛卖出（动用底仓）后、等待回落买回的状态 */
+export interface AutoUpHeld {
+  levelId: string
+  /** 高抛卖出的自动流水 id（用户删除该流水后自动取消待买回） */
+  tradeId: string
+  /** 实际卖出价（用户改单后以流水为准） */
+  sellPrice: number
+  /** 实际卖出份数（用户改单后以流水为准） */
+  shares: number
+  /** 卖出发生的 5m K 线时间戳（ms） */
+  ts: number
+}
+
 /** 单只 ETF 的自动同步状态 */
 export interface AutoCodeState {
   /** 最后已处理的 5 分钟 K 线时间（ISO），下次只回放它之后的柱子 */
   lastSyncedAt?: string
   /** 上次尝试同步时间（ISO，仅用于 UI 展示） */
   lastRunAt?: string
-  /** 已买入待卖出的档位：levelId → 状态 */
+  /** 已买入待卖出的向下网格档位：levelId → 状态 */
   held?: Record<string, AutoHeld>
+  /** 已高抛卖出、等待回落到买回价的向上档位：levelId → 待买回状态 */
+  upHeld?: Record<string, AutoUpHeld>
   /** 最近一次同步结果 */
   lastAdded?: number
   lastError?: string

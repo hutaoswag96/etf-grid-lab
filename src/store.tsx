@@ -178,7 +178,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [portfolio],
   )
   const matched = useMemo(() => matchTrades(trades), [trades])
-  const pool = useMemo(() => computePool(strategy, cashByCode, matched), [strategy, cashByCode, matched])
+  const pool = useMemo(() => computePool(strategy, cashByCode, matched, trades), [strategy, cashByCode, matched, trades])
   const kpi = useMemo(
     () => computeKpi(strategy, matched, pool.available, pool.poolTotal),
     [strategy, matched, pool],
@@ -472,12 +472,30 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const codes = livePortfolio.etfs.map((e) => e.code)
       const barsByCode: Record<string, FiveMinBar[] | undefined> = {}
       const failedCodes: string[] = []
+      const latestClose: Record<string, number> = {}
+      const now = Date.now()
       const results = await Promise.allSettled(
-        codes.map(async (code) => ({ code, bars: await fetchFiveMinBars(code) })),
+        codes.map(async (code) => {
+          // 多日未同步时，按 lastSyncedAt（或启用时间）距今天数自适应加大拉取条数，避免只拿到最近一段而漏掉中间柱
+          const sinceIso = autoSync.codes[code]?.lastSyncedAt ?? autoSync.enabledAt
+          const sinceMs = sinceIso ? Date.parse(sinceIso) : undefined
+          const bars = await fetchFiveMinBars(code, {
+            sinceMs: Number.isFinite(sinceMs as number) ? sinceMs : undefined,
+            now,
+          })
+          return { code, bars }
+        }),
       )
       results.forEach((r, i) => {
-        if (r.status === 'fulfilled') barsByCode[r.value.code] = r.value.bars
-        else failedCodes.push(codes[i])
+        if (r.status === 'fulfilled') {
+          const bars = r.value.bars
+          barsByCode[r.value.code] = bars
+          // 最新一根 5 分钟 K 线（按时间戳最大者）的收盘价 → 顺手刷新顶部现价
+          if (bars.length) {
+            const latest = bars.reduce((a, b) => (b.ts > a.ts ? b : a))
+            if (latest.close > 0) latestClose[r.value.code] = latest.close
+          }
+        } else failedCodes.push(codes[i])
       })
       const out = replayFiveMin({
         strategy,
@@ -496,6 +514,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         })
       }
       setAutoSync(out.state)
+      // 用最新 5 分钟 K 线收盘价刷新现价（K 线头部「最新」/ 现价、策略网格基准价与页面各处同步变化）
+      for (const [code, close] of Object.entries(latestClose)) {
+        const m = ETF_MAP[code]
+        if (!m) continue
+        const next = Number(close.toFixed(4))
+        if (!(next > 0) || Math.abs(m.refPrice - next) < 1e-9) continue
+        updateEtfMeta(code, { refPrice: next })
+        invalidateKline(code)
+      }
       const buys = out.stats.reduce((s, x) => s + x.buys, 0)
       const sells = out.stats.reduce((s, x) => s + x.sells, 0)
       const failed = out.stats.filter((x) => x.error).length

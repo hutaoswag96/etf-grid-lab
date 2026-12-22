@@ -2,6 +2,7 @@ import type {
   AutoCodeState,
   AutoHeld,
   AutoSyncState,
+  AutoUpHeld,
   EtfPlan,
   GridLevel,
   Strategy,
@@ -21,9 +22,12 @@ import { computePool, matchTrades } from './trade'
  *  每根 5m K 线的路径顺序：
  *    阴线（close < open）： open → high → low → close（先卖后买）
  *    阳线（close ≥ open）： open → low → high → close（先买后卖）
- *  相邻点之间：
- *    上行 → 检查全部「已买入待卖出」档位，触及 sellPrice 记卖出并回流池
- *    下行 → 检查全部「待触发买入」档位，触及 buyPrice 且共用池可用余额充足时记买入并占用池
+ *  相邻点之间（按价格穿越顺序成交）：
+ *    上行 → ① 已买入的向下档位触及 sellPrice 记卖出并回流池
+ *           ② 向上高抛档位（基准价上方）触及 sellPrice：动用底仓，扣减后仍 ≥ 最小底仓保留份数时
+ *              记一笔 base 卖出，资金回流共用池，进入 upHeld 等待回落买回
+ *    下行 → ① upHeld 待买回档位触及 buyPrice（= 上一格高抛价 / 理论买回价）：用池现金买回 base
+ *           ② 待触发的向下档位触及 buyPrice 且共用池可用余额 / 抽水上限充足时记买入并占用池
  *
  *  小网（等比）与大网（等差）各自维护 fixed 每笔份数，买入后该档进入 held，
  *  卖出后移除；所有自动流水标记 source='auto'、note 以「自动同步 (5m K线)」开头，
@@ -83,7 +87,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
   const cashByCode: Record<string, number> = {}
   for (const e of portfolio.etfs) cashByCode[e.code] = e.cashAmount
   const baseMatched = matchTrades(trades)
-  const basePool = computePool(strategy, cashByCode, baseMatched)
+  const basePool = computePool(strategy, cashByCode, baseMatched, trades)
 
   const shared = strategy.capitalMode === 'shared'
   let globalAvail = basePool.available
@@ -159,6 +163,30 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
       }
     }
 
+    // 向上高抛档（基准价上方，动用底仓）：小网等比 / 大网等差
+    const upLevels: GridLevel[] = [...comp.smallUpGrids, ...comp.largeUpGrids].filter(
+      (l) => l.shares > 0 && l.dir === 'up',
+    )
+    const upMap = new Map<string, GridLevel>(upLevels.map((l) => [l.id, l]))
+    const minKeep = comp.minKeepShares
+
+    // 高抛后待买回状态：剔除用户已删除的高抛卖出流水
+    const upHeld: Record<string, AutoUpHeld> = {}
+    for (const [lid, p] of Object.entries(prevState.upHeld ?? {})) {
+      const old = tradeById.get(p.tradeId)
+      if (!old || old.side !== 'sell' || !upMap.has(lid)) continue
+      upHeld[lid] = {
+        ...p,
+        sellPrice: old.price,
+        shares: old.shares,
+      }
+    }
+
+    // 当前底仓可用份数：既有 trades 的底仓净持仓（FIFO 未平批次），高抛卖出扣减、回落买回补回
+    let baseHeld = baseMatched.openLots
+      .filter((l) => l.code === code && l.net === 'base')
+      .reduce((s, l) => s + l.shares, 0)
+
     let lastSyncedTs = prevState.lastSyncedAt ? Date.parse(prevState.lastSyncedAt) : NaN
     let lastPrice: number | undefined
     let skippedPool = 0
@@ -168,23 +196,30 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
       side: 'buy' | 'sell',
       bar: FiveMinBar,
       shares: number,
+      opts?: { net?: Trade['net']; note?: string },
     ): Trade | null => {
       const price = side === 'buy' ? lv.buyPrice : lv.sellPrice
       const amount = round2(price * shares)
       const fee = calcFee(amount, strategy.fee)
-      const id = `auto-${code}-${lv.net}-${lv.index}-${bar.ts}-${side}`
+      const isUp = lv.dir === 'up'
+      const id = isUp
+        ? `auto-${code}-${lv.net}-up${Math.abs(lv.index)}-${bar.ts}-${side}`
+        : `auto-${code}-${lv.net}-${lv.index}-${bar.ts}-${side}`
       if (allIds.has(id)) return null
+      const note =
+        opts?.note ??
+        `自动同步 (5m K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档${side === 'buy' ? '买入' : '卖出'} @ ${fmtBarTime(bar)}`
       const trade: Trade = {
         id,
         strategyId: strategy.id,
         code,
-        net: lv.net,
+        net: opts?.net ?? lv.net,
         side,
         price,
         shares,
         fee,
         time: new Date(bar.ts).toISOString(),
-        note: `自动同步 (5m K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档${side === 'buy' ? '买入' : '卖出'} @ ${fmtBarTime(bar)}`,
+        note,
         source: 'auto',
       }
       allIds.add(id)
@@ -192,66 +227,134 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
       return trade
     }
 
-    const trySells = (to: number, bar: FiveMinBar) => {
-      const cands: { lv: GridLevel; h: AutoHeld }[] = []
-      for (const [lid, h] of Object.entries(held)) {
+    /** 上行：向下档已买入待卖 + 向上高抛档（动用底仓）统一按触发价从低到高穿越 */
+    const tryUpward = (to: number, bar: FiveMinBar) => {
+      const EPS = 1e-9
+      type Ev = { kind: 'held'; lv: GridLevel; price: number } | { kind: 'up'; lv: GridLevel; price: number }
+      const evs: Ev[] = []
+      for (const [lid] of Object.entries(held)) {
         const lv = levelMap.get(lid)
         if (!lv) continue // 策略参数已变，保留原状态不动
-        if (lv.sellPrice <= to + 1e-9) cands.push({ lv, h })
+        if (lv.sellPrice <= to + EPS) evs.push({ kind: 'held', lv, price: lv.sellPrice })
       }
-      // 上行依次穿越：卖出价低的先成交
-      cands.sort((a, b) => a.lv.sellPrice - b.lv.sellPrice)
-      for (const { lv, h } of cands) {
-        const trade = pushAuto(lv, 'sell', bar, h.shares)
-        if (!trade) continue
-        const proceedsNet = round2(lv.sellPrice * h.shares - trade.fee)
-        addAvail(code, proceedsNet)
-        occupied[code] = round2((occupied[code] ?? 0) - h.buyCost)
-        delete held[lv.id]
-        stat.sells++
+      for (const lv of upLevels) {
+        if (upHeld[lv.id]) continue // 已高抛待买回，等回落成交后才重新挂出
+        if (lv.sellPrice <= to + EPS) evs.push({ kind: 'up', lv, price: lv.sellPrice })
+      }
+      // 上行依次穿越：卖出价低的先成交；同价时网格卖出优先于新开高抛
+      evs.sort((a, b) => a.price - b.price || (a.kind === b.kind ? 0 : a.kind === 'held' ? -1 : 1))
+      for (const ev of evs) {
+        const lv = ev.lv
+        if (ev.kind === 'held') {
+          const h = held[lv.id]
+          if (!h) continue
+          const trade = pushAuto(lv, 'sell', bar, h.shares)
+          if (!trade) continue
+          const proceedsNet = round2(lv.sellPrice * h.shares - trade.fee)
+          addAvail(code, proceedsNet)
+          occupied[code] = round2((occupied[code] ?? 0) - h.buyCost)
+          delete held[lv.id]
+          stat.sells++
+        } else {
+          const shares = lv.shares
+          if (!(shares > 0) || upHeld[lv.id]) continue
+          // 动用底仓：扣减后不得低于「最小底仓保留份数」
+          if (baseHeld - shares < minKeep - 1e-9) continue
+          const trade = pushAuto(lv, 'sell', bar, shares, {
+            net: 'base',
+            note: `自动同步 (5m K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档高抛卖出（动用底仓） @ ${fmtBarTime(bar)}`,
+          })
+          if (!trade) continue
+          const proceedsNet = round2(lv.sellPrice * shares - trade.fee)
+          addAvail(code, proceedsNet)
+          baseHeld -= shares
+          upHeld[lv.id] = {
+            levelId: lv.id,
+            tradeId: trade.id,
+            sellPrice: lv.sellPrice,
+            shares,
+            ts: bar.ts,
+          }
+          stat.sells++
+        }
       }
     }
 
-    const tryBuys = (to: number, bar: FiveMinBar) => {
-      const cands = levels.filter(
-        (lv) => !held[lv.id] && lv.shares > 0 && lv.buyPrice >= to - 1e-9,
-      )
-      // 下行依次穿越：买入价高的先成交
-      cands.sort((a, b) => b.buyPrice - a.buyPrice)
-      for (const lv of cands) {
-        const amount = round2(lv.buyPrice * lv.shares)
-        const fee = calcFee(amount, strategy.fee)
-        const cost = round2(amount + fee)
-        if (!(cost > 0)) continue
-        const cap = caps[code] ?? 0
-        const okAvail = availOf(code) + 1e-6 >= cost
-        const okCap = !(cap > 0) || (occupied[code] ?? 0) + cost <= cap + 1e-6
-        if (!okAvail || !okCap) {
-          skippedPool++
-          continue
+    /** 下行：高抛待买回（回落买回底仓）+ 向下档待触发买入统一按触发价从高到低穿越 */
+    const tryDownward = (to: number, bar: FiveMinBar) => {
+      const EPS = 1e-9
+      type Ev = { kind: 'buyback'; lv: GridLevel; price: number } | { kind: 'buy'; lv: GridLevel; price: number }
+      const evs: Ev[] = []
+      for (const lid of Object.keys(upHeld)) {
+        const lv = upMap.get(lid)
+        if (!lv) continue
+        if (lv.buyPrice >= to - EPS) evs.push({ kind: 'buyback', lv, price: lv.buyPrice })
+      }
+      for (const lv of levels) {
+        if (held[lv.id] || !(lv.shares > 0)) continue
+        if (lv.buyPrice >= to - EPS) evs.push({ kind: 'buy', lv, price: lv.buyPrice })
+      }
+      // 下行依次穿越：买入价高的先成交；同价时先买回底仓再新开网格
+      evs.sort((a, b) => b.price - a.price || (a.kind === b.kind ? 0 : a.kind === 'buyback' ? -1 : 1))
+      for (const ev of evs) {
+        const lv = ev.lv
+        if (ev.kind === 'buyback') {
+          const p = upHeld[lv.id]
+          if (!p) continue
+          const shares = p.shares
+          const amount = round2(lv.buyPrice * shares)
+          const fee = calcFee(amount, strategy.fee)
+          const cost = round2(amount + fee)
+          if (!(cost > 0)) continue
+          if (availOf(code) + 1e-6 < cost) {
+            skippedPool++
+            continue
+          }
+          const trade = pushAuto(lv, 'buy', bar, shares, {
+            net: 'base',
+            note: `自动同步 (5m K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档回落买回（补回底仓） @ ${fmtBarTime(bar)}`,
+          })
+          if (!trade) continue
+          addAvail(code, -cost)
+          baseHeld += shares
+          delete upHeld[lv.id]
+          stat.buys++
+        } else {
+          if (held[lv.id]) continue
+          const amount = round2(lv.buyPrice * lv.shares)
+          const fee = calcFee(amount, strategy.fee)
+          const cost = round2(amount + fee)
+          if (!(cost > 0)) continue
+          const cap = caps[code] ?? 0
+          const okAvail = availOf(code) + 1e-6 >= cost
+          const okCap = !(cap > 0) || (occupied[code] ?? 0) + cost <= cap + 1e-6
+          if (!okAvail || !okCap) {
+            skippedPool++
+            continue
+          }
+          const trade = pushAuto(lv, 'buy', bar, lv.shares)
+          if (!trade) continue
+          addAvail(code, -cost)
+          occupied[code] = round2((occupied[code] ?? 0) + cost)
+          held[lv.id] = {
+            levelId: lv.id,
+            tradeId: trade.id,
+            buyPrice: lv.buyPrice,
+            shares: lv.shares,
+            buyCost: cost,
+            ts: bar.ts,
+          }
+          stat.buys++
         }
-        const trade = pushAuto(lv, 'buy', bar, lv.shares)
-        if (!trade) continue
-        addAvail(code, -cost)
-        occupied[code] = round2((occupied[code] ?? 0) + cost)
-        held[lv.id] = {
-          levelId: lv.id,
-          tradeId: trade.id,
-          buyPrice: lv.buyPrice,
-          shares: lv.shares,
-          buyCost: cost,
-          ts: bar.ts,
-        }
-        stat.buys++
       }
     }
 
-    /** 沿路径判断：上行只看卖出档，下行只看买入档 */
+    /** 沿路径判断：上行处理卖出与高抛，下行处理买回与低吸 */
     const step = (from: number, to: number, bar: FiveMinBar) => {
       if (!Number.isFinite(from) || !Number.isFinite(to)) return
       const EPS = 1e-9
-      if (to > from + EPS) trySells(to, bar)
-      else if (to < from - EPS) tryBuys(to, bar)
+      if (to > from + EPS) tryUpward(to, bar)
+      else if (to < from - EPS) tryDownward(to, bar)
     }
 
     for (const bar of bars) {
@@ -272,6 +375,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
     const nextState: AutoCodeState = {
       ...prevState,
       held,
+      upHeld,
       lastRunAt: runIso,
       lastAdded: stat.buys + stat.sells,
     }

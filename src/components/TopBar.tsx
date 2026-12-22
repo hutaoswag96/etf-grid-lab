@@ -128,7 +128,7 @@ export function KpiCards() {
         {cards.map((c, i) => {
           const isPool = i === 0
           return (
-            <div key={c.label} className="card px-3.5 py-3">
+            <div key={c.label} className="card px-3.5 py-3 min-w-0">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-[10.5px] muted tracking-wide truncate">{c.label}</div>
                 {isPool && (
@@ -156,7 +156,7 @@ export function KpiCards() {
                     />
                   </div>
                   {isPool && (
-                    <div className="mt-1.5 flex items-center gap-1.5 text-[10px] muted num">
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] muted num">
                       {poolRows.map(([code, s]) => (
                         <button
                           key={code}
@@ -193,7 +193,7 @@ export function KpiCards() {
               {strategy.capitalMode === 'shared' ? '共用备用金池 · 各标的占用明细' : '单标的独立池 · 各标的占用明细'}
             </span>
             <span className="text-[10px] muted num">
-              已占用 ¥{money(pool.poolTotal - kpi.poolAvailable, 0)} / 总量 ¥{money(pool.poolTotal, 0)} · 可用 ¥{money(kpi.poolAvailable, 0)}
+              已占用（网格）¥{money(pool.occupiedTotal, 0)} / 总量 ¥{money(pool.poolTotal, 0)} · 可用 ¥{money(kpi.poolAvailable, 0)}
             </span>
           </div>
           <div className="space-y-1.5">

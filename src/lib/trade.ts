@@ -113,15 +113,40 @@ export function matchTrades(trades: Trade[]): MatchResult {
  *  - 任一标的网格买入 → 从池扣款（记为该标的 occupied）
  *  - 卖出止盈 → 本金 + 利润回流池（occupied 释放，利润计入 realizedProfit 扩大可用额度）
  *  - available = poolTotal + realizedProfit - Σ occupied
+ *  - 高抛底仓（source='auto' 且 net='base'）：卖出净额全额回流池、回落买回全额从池扣款；
+ *    这些自动卖出产生的已实现利润已在 realizedProfit 里计过一次，需扣除避免重复：
+ *      adj = Σ(auto base 卖出净额 − 买入成本) − Σ(auto base 卖出产生的已实现利润)
+ *    （没有自动底仓流水时 adj=0，口径与旧版完全一致）
  *  - 单标的抽水上限 cap = poolTotal * maxPoolShare
  */
 export function computePool(
   strategy: Strategy,
   cashByCode: Record<string, number>,
   matched: MatchResult,
+  trades: Trade[] = [],
 ): PoolSnapshot {
   const warnings: PoolWarning[] = []
   const byCode: PoolSnapshot['byCode'] = {}
+
+  // 自动高抛底仓的现金流调整（卖出本金回流池、买回从池扣款）
+  const tradeById = new Map(trades.map((t) => [t.id, t]))
+  const autoBaseCash: Record<string, number> = {}
+  const autoBaseRealized: Record<string, number> = {}
+  for (const t of trades) {
+    if (t.source !== 'auto' || t.net !== 'base') continue
+    const amt = round2(t.price * t.shares)
+    const flow = t.side === 'sell' ? round2(amt - t.fee) : -round2(amt + t.fee)
+    autoBaseCash[t.code] = round2((autoBaseCash[t.code] || 0) + flow)
+  }
+  for (const m of matched.matches) {
+    if (m.net !== 'base') continue
+    if (tradeById.get(m.sellTradeId)?.source !== 'auto') continue
+    autoBaseRealized[m.code] = round2((autoBaseRealized[m.code] || 0) + m.netProfit)
+  }
+  const codesAdj = new Set([...Object.keys(autoBaseCash), ...Object.keys(autoBaseRealized)])
+  const baseAdj = (code: string) =>
+    round2((autoBaseCash[code] || 0) - (autoBaseRealized[code] || 0))
+  const adjTotal = round2([...codesAdj].reduce((s, c) => s + baseAdj(c), 0))
 
   const globalPool =
     strategy.capitalMode === 'shared'
@@ -145,7 +170,7 @@ export function computePool(
     const realized = matched.realizedByCode[code] || 0
     const localPool = strategy.capitalMode === 'shared' ? globalPool : round2(cashByCode[code] || 0)
     const cap = round2(localPool * plan.maxPoolShare)
-    const available = round2(localPool + realized - occupied)
+    const available = round2(localPool + realized + baseAdj(code) - occupied)
     byCode[code] = {
       occupied,
       cap,
@@ -160,7 +185,7 @@ export function computePool(
   }
 
   const realizedProfit = matched.realizedProfit
-  const available = round2(poolTotal + realizedProfit - occupiedTotal)
+  const available = round2(poolTotal + realizedProfit + adjTotal - occupiedTotal)
 
   // 抽水上限预警
   for (const [code, s] of Object.entries(byCode)) {

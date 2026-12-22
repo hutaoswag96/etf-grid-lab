@@ -109,7 +109,7 @@ export function Sidebar() {
           />
         </div>
         <div className="text-[10px] muted mt-1 num">
-          占用 {money(kpi.poolTotal - kpi.poolAvailable, 0)} / {money(pool.poolTotal, 0)}
+          占用 {money(pool.occupiedTotal, 0)} / {money(pool.poolTotal, 0)}
         </div>
       </div>
 

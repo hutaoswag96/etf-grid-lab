@@ -199,9 +199,10 @@ export default function LedgerPage() {
     const sorted = [...trades].sort((a, b) => new Date(b.time).getTime() - new Date(a.time).getTime())
     return sorted.map((t) => {
       const amount = round2(t.price * t.shares)
-      // 底仓不占用备用金池，池变动记 0（表中显示为「—」）
-      const delta =
-        t.net === 'base' ? 0 : t.side === 'buy' ? -(amount + t.fee) : amount - t.fee
+      // 普通底仓不占用备用金池（池变动记 0）；5m 自动高抛/回落买回动用底仓，卖出净额回池、买回从池扣款
+      const autoBase = t.net === 'base' && t.source === 'auto'
+      const flowsPool = t.net !== 'base' || autoBase
+      const delta = flowsPool ? (t.side === 'buy' ? -(amount + t.fee) : amount - t.fee) : 0
       return { ...t, amount, delta }
     })
   }, [trades])
@@ -667,7 +668,8 @@ export default function LedgerPage() {
           >
             <div>
               只拉取已启用标的的 5 分钟 K 线：阴线按 open→high→low→close、阳线按 open→low→high→close 逐根回放网格触发；
-              买入占用共用池，卖出本金+利润回流。自动流水标记「自动同步 (5m K线)」，可随时改价或删除。自动记账只处理已启用标的的向下买入/卖出档。
+              向下档买入占用共用池、卖出本金+利润回流；基准价上方的向上高抛档在底仓充足（扣减后仍 ≥ 最小底仓保留份数）时自动卖出底仓并把资金回流进池，回落到上一格自动买回补回底仓。
+              自动流水标记「自动同步 (5m K线)」，可随时改价或删除；同步时顺带用最新一根 5 分钟 K 线收盘价刷新现价。
             </div>
             {syncReport && (
               <div style={{ color: syncReport.failed ? 'var(--warn)' : 'var(--cash)' }}>
@@ -681,7 +683,7 @@ export default function LedgerPage() {
             <div>
               回放起点：上次已同步时间 ＞ 策略启用时间
               {autoSync.enabledAt ? `（${new Date(autoSync.enabledAt).toLocaleString('zh-CN')}）` : '（未记录时默认从当日 00:00 起）'}
-              ；每只标的分开记录最后回放时间，只增量回放更新的 5 分钟 K 线，不重复记账。
+              ；每只标的分开记录最后回放时间，只增量回放更新的 5 分钟 K 线；多日未同步时自动加大拉取条数并按时间顺序完整遍历，不重复记账、不漏柱。
             </div>
           </div>
         )}
@@ -922,7 +924,9 @@ export default function LedgerPage() {
                   <td className="num">¥{money(t.amount, 2)}</td>
                   <td className="num muted">{t.fee.toFixed(2)}</td>
                   <td className="num" style={{ color: t.delta > 0 ? 'var(--cash)' : t.delta < 0 ? 'var(--muted)' : 'var(--muted)' }}>
-                    {t.net === 'base' ? '—' : `${t.delta >= 0 ? '+' : '−'}¥${money(Math.abs(t.delta), 2)}`}
+                    {t.net === 'base' && t.source !== 'auto'
+                      ? '—'
+                      : `${t.delta >= 0 ? '+' : '−'}¥${money(Math.abs(t.delta), 2)}`}
                   </td>
                   <td>
                     <div className="flex items-center gap-0.5">

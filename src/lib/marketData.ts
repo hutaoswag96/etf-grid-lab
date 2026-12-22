@@ -808,38 +808,57 @@ function pickTencentKline5(j: any, symbol: string): FiveMinBar[] {
  * 拉取单只 ETF 的 5 分钟 K 线：东财直连 → 东财 JSONP → 腾讯 m5 → 自建代理。
  * 仅对已启用策略的标的调用，不请求全市场。
  */
-export async function fetchFiveMinBars(input: string): Promise<FiveMinBar[]> {
+export async function fetchFiveMinBars(
+  input: string,
+  opts?: { sinceMs?: number; now?: number },
+): Promise<FiveMinBar[]> {
   const parsed = parseCode(input)
   if (!parsed) throw new Error('请输入 6 位 ETF 代码')
   const { secid } = parsed
   const symbol = symbolOf(parsed.code)
+  const now = opts?.now ?? Date.now()
+  const sinceMs = opts?.sinceMs
+  // 多日同步：按距上次同步的时间跨度放大 lmt（5 分钟一根，额外留 160 根缓冲），上限 5000 根
+  let lmt = 1000
+  if (typeof sinceMs === 'number' && Number.isFinite(sinceMs) && sinceMs < now) {
+    const slots = Math.ceil((now - sinceMs) / 300000)
+    lmt = Math.min(5000, Math.max(1000, slots + 160))
+  }
+  const emUrl = EM_KLINE_5M(secid, lmt)
 
   try {
-    const j = await fetchJson(EM_KLINE_5M(secid), 15000)
+    const j = await fetchJson(emUrl, 15000)
     const bars = pickEmKline5(j)
     if (bars.length) return bars
   } catch {
     /* 继续兜底 */
   }
   try {
-    const j = await jsonp(EM_KLINE_5M(secid), 'cb', 10000)
+    const j = await jsonp(emUrl, 'cb', 10000)
     const bars = pickEmKline5(j)
     if (bars.length) return bars
   } catch {
     /* 继续兜底 */
   }
+  let txBars: FiveMinBar[] = []
   try {
     const j = await fetchJson(TX_KLINE_5M(symbol), 15000)
     const bars = pickTencentKline5(j, symbol)
-    if (bars.length) return bars
+    if (bars.length) {
+      // 腾讯 m5 单次最多约 320 根（≈6.5 个交易日）：若明显截断（早于 lastSyncedAt）先试代理拿完整区间
+      const truncated = typeof sinceMs === 'number' && Number.isFinite(sinceMs) && bars.length >= 300 && bars[0].ts > sinceMs + 5 * 60 * 1000
+      if (!truncated) return bars
+      txBars = bars
+    }
   } catch {
     /* 继续兜底 */
   }
   try {
-    const bars = await viaProxy(EM_KLINE_5M(secid), pickEmKline5)
+    const bars = await viaProxy(emUrl, pickEmKline5)
     if (bars.length) return bars
   } catch {
     /* ignore */
   }
+  if (txBars.length) return txBars
   throw new Error('5分钟K线获取失败（东财/腾讯/代理均不可用）')
 }

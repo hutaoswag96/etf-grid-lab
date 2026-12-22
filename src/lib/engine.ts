@@ -386,7 +386,8 @@ export function computeKpi(
   return {
     poolAvailable: available,
     poolTotal,
-    poolUsage: poolTotal > 0 ? round4((poolTotal - available) / poolTotal) : 0,
+    // 高抛底仓回款 / 已实现利润会让可用现金超过初始池总量，占用率按 0~1 夹紧，避免负值
+    poolUsage: poolTotal > 0 ? round4(clamp((poolTotal - available) / poolTotal, 0, 1)) : 0,
     realizedProfit: matched.realizedProfit,
     totalFee: matched.totalFee,
     openCost,
