@@ -35,6 +35,9 @@ import { applyBackup, downloadBackup, parseBackup } from '../lib/backup'
 
 const NET_LABEL: Record<NetKind, string> = { base: '底仓', small: '小网', large: '大网' }
 const NET_COLOR: Record<NetKind, string> = { base: 'var(--base)', small: 'var(--small)', large: 'var(--large)' }
+/** 买卖方向用中性蓝/橙，避免与 A 股红涨绿跌的盈亏数字混色 */
+const DIR_BUY = '#3b82f6'
+const DIR_SELL = '#f97316'
 const SOURCE_LABEL: Record<string, string> = {
   auto: '自动同步 (1m K线)',
   calibrate: '持仓校准',
@@ -90,6 +93,7 @@ export default function LedgerPage() {
     setAutoRefresh,
     calibratePositions,
     ui,
+    setUi,
     setLiveStrategy,
     syncLiveBasePrice,
     restoreLiveStrategy,
@@ -367,6 +371,9 @@ export default function LedgerPage() {
       alive = false
     }
   }, [autoSync.autoOnOpen, syncFiveMin, toast])
+
+  /** 点击持仓/流水中的标的 → 直达「K线复盘」分时视图核对真实买卖点 */
+  const openChart = (code: string) => setUi({ activeCode: code, page: 'chart', chartPeriod: 'intraday' })
 
   const doExportBackup = () => {
     const r = downloadBackup()
@@ -821,8 +828,15 @@ export default function LedgerPage() {
               {shownPositions.map((p) => (
                 <tr key={p.code}>
                   <td>
-                    <span className="mono">{p.code}</span>{' '}
-                    <span className="muted text-[11px]">{p.name}</span>
+                    <button
+                      className="inline-flex items-baseline gap-1 cursor-pointer hover:underline text-left"
+                      style={{ color: 'var(--base)' }}
+                      onClick={() => openChart(p.code)}
+                      title={`点击直达 ${p.code} 分时线，核对真实买卖点`}
+                    >
+                      <span className="mono font-semibold">{p.code}</span>
+                      <span className="muted text-[11px]">{p.name}</span>
+                    </button>
                   </td>
                   <td className="num">{p.px.toFixed(3)}</td>
                   <td className="num font-semibold">
@@ -1034,8 +1048,15 @@ export default function LedgerPage() {
                     {new Date(t.time).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
                   </td>
                   <td>
-                    <span className="mono">{t.code}</span>{' '}
-                    <span className="muted text-[11px]">{ETF_MAP[t.code]?.shortName}</span>
+                    <button
+                      className="inline-flex items-baseline gap-1 cursor-pointer hover:underline text-left"
+                      style={{ color: 'var(--base)' }}
+                      onClick={() => openChart(t.code)}
+                      title={`点击直达 ${t.code} 分时线，核对这笔成交价与买卖点`}
+                    >
+                      <span className="mono font-semibold">{t.code}</span>
+                      <span className="muted text-[11px]">{ETF_MAP[t.code]?.shortName}</span>
+                    </button>
                   </td>
                   <td title={t.reason || t.note}>
                     <Badge color={NET_COLOR[t.resolvedNet]} bg={`${NET_COLOR[t.resolvedNet]}18`}>
@@ -1070,7 +1091,7 @@ export default function LedgerPage() {
                     )}
                   </td>
                   <td>
-                    <span className="flex items-center justify-end gap-1" style={{ color: t.side === 'buy' ? 'var(--up)' : 'var(--down)' }}>
+                    <span className="flex items-center justify-end gap-1 font-medium" style={{ color: t.side === 'buy' ? DIR_BUY : DIR_SELL }}>
                       {t.side === 'buy' ? <ArrowDownLeft size={11} /> : <ArrowUpRight size={11} />}
                       {t.side === 'buy' ? '买入' : '卖出'}
                     </span>
@@ -1398,8 +1419,8 @@ export default function LedgerPage() {
               size="md"
               value={form.side}
               options={[
-                { value: 'buy', label: '买入', color: 'var(--up)' },
-                { value: 'sell', label: '卖出', color: 'var(--down)' },
+                { value: 'buy', label: '买入', color: DIR_BUY },
+                { value: 'sell', label: '卖出', color: DIR_SELL },
               ]}
               onChange={(v) => setForm({ ...form, side: v as Side })}
             />

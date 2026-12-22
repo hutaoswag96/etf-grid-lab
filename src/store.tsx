@@ -63,6 +63,8 @@ interface UiState {
   activeCode: string
   /** 实盘专注模式（锁定）：隐藏策略生成器/网格清单，防误触改乱配置 */
   focusLock: boolean
+  /** K线复盘周期：intraday=分时今日 / 1m / 5m / day=日K近3年 */
+  chartPeriod: 'intraday' | '1m' | '5m' | 'day'
 }
 
 interface Store {
@@ -167,6 +169,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       page: 'generator',
       activeCode: '',
       focusLock: false,
+      chartPeriod: 'intraday',
     }),
   )
   const [autoSync, setAutoSync] = useState<AutoSyncState>(() => storage.loadAutoSync())

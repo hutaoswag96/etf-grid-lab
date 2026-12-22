@@ -117,6 +117,7 @@ export function KpiCards() {
       value: `¥${money(kpi.poolAvailable, 2)}`,
       color: 'var(--cash)',
       sub: `${strategy.capitalMode === 'shared' ? '池总量' : '各池合计'} ¥${money(pool.poolTotal, 0)} · 占用 ${totalUsagePct.toFixed(1)}%`,
+      title: '可用现金含已实现利润回流；各标的占比统一按共用池总量计算',
       bar: kpi.poolUsage,
       barColor: kpi.poolUsage > 0.85 ? 'var(--danger)' : 'var(--base)',
     },
@@ -167,7 +168,7 @@ export function KpiCards() {
               <div className="kpi-value mt-1" style={{ color: c.color }}>
                 {c.value}
               </div>
-              <div className="text-[10.5px] muted mt-1 num truncate">{c.sub}</div>
+              <div className="text-[10.5px] muted mt-1 num truncate" title={(c as any).title}>{c.sub}</div>
               {c.bar !== null && (
                 <>
                   <div className="mt-2 h-[3px] rounded-full overflow-hidden" style={{ background: 'var(--border)' }}>
@@ -245,7 +246,7 @@ export function KpiCards() {
           </div>
           <div className="mt-2 pt-2 text-[10px] muted num leading-relaxed" style={{ borderTop: '1px dashed var(--border)' }}>
             口径：各标的占比分母统一为共用池总量 ¥{money(pool.poolTotal, 0)}，加总 = 顶部总占用 {totalUsagePct.toFixed(1)}%；
-            底仓高抛回笼现金 ¥{money(kpi.baseRecycledCash, 2)} 单独记账，不混入网内利润。
+            可用现金含已实现利润回流；底仓高抛回笼现金 ¥{money(kpi.baseRecycledCash, 2)} 单独记账，不混入网内利润。
             总资产 ¥{money(kpi.totalAssets, 2)} = 持仓市值 ¥{money(kpi.openMarketValue, 2)} + 共用池可用 ¥
             {money(kpi.poolAvailable, 2)} + 底仓回笼 ¥{money(kpi.baseRecycledCash, 2)}。
           </div>

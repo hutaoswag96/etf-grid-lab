@@ -1046,6 +1046,79 @@ export interface ReplayBars {
   coverage: import('../types').BarCoverage
 }
 
+/** 分时当日接口返回：分钟柱 + 昨收 */
+export interface TrendsToday {
+  bars: FiveMinBar[]
+  prevClose?: number
+}
+
+/** 东财 trends2 当日分时（ndays=1）：一次拿全今日 09:30 至今的分钟柱与昨收 */
+export async function fetchTrends2Today(input: string): Promise<TrendsToday> {
+  const parsed = parseCode(input)
+  if (!parsed) throw new Error('请输入 6 位 ETF 代码')
+  const url = EM_TRENDS2(parsed.secid, 1)
+  const pick = (j: any): TrendsToday => {
+    const bars = pickTrends2(j)
+    const prev = Number(j?.data?.preClose)
+    return { bars, prevClose: Number.isFinite(prev) && prev > 0 ? prev : undefined }
+  }
+  for (const load of [
+    () => fetchJson(url, 15000).then(pick),
+    () => jsonp(url, 'cb', 10000).then(pick),
+    () => viaProxy(url, pick),
+  ]) {
+    try {
+      const out = await load()
+      if (out.bars.length) return out
+    } catch {
+      /* 下一层 */
+    }
+  }
+  return { bars: [] }
+}
+
+export type ChartPeriod = 'intraday' | '1m' | '5m'
+
+export interface ChartBars {
+  bars: FiveMinBar[]
+  /** 实际数据来源描述（用于界面标注） */
+  source: string
+  /** 昨收（分时线基准） */
+  prevClose?: number
+}
+
+/**
+ * 复盘图表数据通道：仅拉取当前选中这一只 ETF。
+ * 分时（今日）= trends2 当日，1m = klt=1 / trends2 近 5 日，5m = klt=5；均带直连→JSONP→兜底层。
+ */
+export async function fetchChartBars(input: string, period: ChartPeriod): Promise<ChartBars> {
+  const dayStart = beijingDayStart(Date.now())
+  if (period === 'intraday') {
+    try {
+      const t = await fetchTrends2Today(input)
+      if (t.bars.length) {
+        return { bars: t.bars, source: '东财 trends2 当日分时', prevClose: t.prevClose }
+      }
+    } catch {
+      /* 兜底 */
+    }
+    const one = await fetchOneMinBars(input).catch(() => [] as FiveMinBar[])
+    const todayOne = one.filter((b) => b.ts >= dayStart)
+    if (todayOne.length) return { bars: todayOne, source: '东财 klt=1 当日分钟' }
+    const five = await fetchFiveMinBars(input).catch(() => [] as FiveMinBar[])
+    const todayFive = five.filter((b) => b.ts >= dayStart)
+    return { bars: todayFive, source: todayFive.length ? '东财 klt=5 当日兜底' : '暂无分时数据' }
+  }
+  if (period === '1m') {
+    const one = await fetchOneMinBars(input)
+    if (one.length) return { bars: one, source: '东财 klt=1 / trends2 近 5 日' }
+    const five = await fetchFiveMinBars(input).catch(() => [] as FiveMinBar[])
+    return { bars: five, source: five.length ? '1m 不可用 · 5m 兜底' : '暂无分钟数据' }
+  }
+  const five = await fetchFiveMinBars(input)
+  return { bars: five, source: '东财 klt=5 / 腾讯 m5' }
+}
+
 /**
  * 组装自动记账数据：1m 接管最近 5 天，更早的缺口用 5m 补齐。
  * 同一时间戳以 1m 为准；1m 完全不可用时整段退回 5m。

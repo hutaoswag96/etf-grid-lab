@@ -22,6 +22,7 @@ export function Chart({
     if (!el) return
     const chart = echarts.init(el, undefined, { renderer: 'canvas' })
     chartRef.current = chart
+    ;(el as any).__chart = chart
     chart.setOption(optionRef.current, true)
     onInit?.(chart)
     const ro = new ResizeObserver(() => chart.resize())
@@ -29,6 +30,7 @@ export function Chart({
     return () => {
       ro.disconnect()
       chart.dispose()
+      delete (el as any).__chart
       chartRef.current = null
     }
     // 仅在主题切换时重建实例，保证坐标轴/文字颜色跟随
