@@ -221,7 +221,20 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const updatePlan = useCallback((code: string, patch: Partial<EtfPlan>) => {
     setStrategyRaw((s) => {
-      let plans = s.plans.map((p) => (p.code === code ? { ...p, ...patch } : p))
+      let plans = s.plans.map((p) => {
+        if (p.code !== code) return p
+        const merged = { ...p, ...patch }
+        // 勾选启用瞬间冻结基准价（已有 startPrice / live.basePrice 的不覆盖），避免之后跟着实时行情漂移
+        if (
+          patch.enabled === true &&
+          !(merged.startPrice && merged.startPrice > 0) &&
+          !(merged.live?.basePrice && merged.live.basePrice > 0)
+        ) {
+          const px = ETF_MAP[code]?.refPrice
+          if (px && px > 0) merged.startPrice = Number(px.toFixed(4))
+        }
+        return merged
+      })
       // 勾选 / 取消勾选后，非自定义模式自动重算占比，保证总和恒为 100%
       const mode = s.allocMode ?? 'balanced'
       if (patch.enabled !== undefined && mode !== 'custom') plans = allocatePlans(plans, mode)
@@ -399,11 +412,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const inTpl = (c: string) => tplWeight.has(c)
 
       let next: EtfPlan[]
+      const frozen = (p: EtfPlan): EtfPlan => {
+        if (p.startPrice && p.startPrice > 0) return p
+        if (p.live?.basePrice && p.live.basePrice > 0) return p
+        const px = ETF_MAP[p.code]?.refPrice
+        return px && px > 0 ? { ...p, startPrice: Number(px.toFixed(4)) } : p
+      }
       if (mode === 'append') {
         // 只补缺失的模板标的；已在列表里的模板标的顺手勾上，不改用户权重
         next = prev.map((p) =>
           inTpl(p.code)
-            ? { ...p, enabled: true, weightPct: p.weightPct > 0 ? p.weightPct : tplWeight.get(p.code)! }
+            ? frozen({ ...p, enabled: true, weightPct: p.weightPct > 0 ? p.weightPct : tplWeight.get(p.code)! })
             : p,
         )
         for (const code of CLASSIC_TEMPLATE) {
@@ -416,7 +435,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         const tpl = CLASSIC_TEMPLATE.map((code) => {
           const old = prev.find((p) => p.code === code)
           return old
-            ? { ...old, enabled: true, weightPct: tplWeight.get(code)! }
+            ? frozen({ ...old, enabled: true, weightPct: tplWeight.get(code)! })
             : makePlan(code, strategy.riskMode, tplWeight.get(code)!)
         })
         const keep = prev

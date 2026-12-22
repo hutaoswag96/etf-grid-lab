@@ -11,6 +11,7 @@ import {
   Database,
   Download,
   History,
+  Lock,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -447,6 +448,13 @@ export default function LedgerPage() {
                 <div key={comp.code} style={{ borderTop: '1px solid var(--border)' }}>
                   {/* 一行摘要横栏 */}
                   <div className="px-3.5 py-2 flex items-center gap-x-2.5 gap-y-1.5 flex-wrap">
+                    <span
+                      className="inline-flex items-center shrink-0"
+                      title={`基准价已锁定 ${comp.basePrice.toFixed(3)}：不随 30 秒实时快照 / 1m K 线同步变动；仅「微调」保存或录底仓勾选同步时才改写`}
+                      aria-label="基准已锁定"
+                    >
+                      <Lock size={12} style={{ color: comp.basePriceLocked ? 'var(--base)' : 'var(--muted)' }} />
+                    </span>
                     <Badge color="var(--base)" bg="var(--base-bg)">
                       <span className="mono">{comp.code}</span> {comp.meta.shortName}
                     </Badge>
@@ -513,11 +521,14 @@ export default function LedgerPage() {
                             <span className="text-[11px] muted font-medium">元</span>
                           </div>
                           <div className="text-[10.5px] muted mt-1 leading-relaxed num">
-                            {comp.basePriceAdjusted
-                              ? '已按实盘微调'
-                              : plan?.startPrice
-                                ? '启用时锁定'
-                                : '按当前参考价'}
+                            <span className="inline-flex items-center gap-1" style={{ color: 'var(--base)' }}>
+                              <Lock size={10} />
+                              {comp.basePriceAdjusted
+                                ? '已按实盘微调 · 已锁定'
+                                : plan?.startPrice
+                                  ? '启用时锁定 · 不随行情变动'
+                                  : '已冻结 · 不随行情变动'}
+                            </span>
                             {' · '}现价 {comp.meta.refPrice.toFixed(3)}
                           </div>
                         </div>
@@ -1469,7 +1480,7 @@ export default function LedgerPage() {
                 style={{ accentColor: 'var(--base)', marginTop: 2 }}
               />
               <span>
-                顺便将本次实际成交价（<b className="num">{form.price.toFixed(3)} 元</b>）同步更新为该标的网格起始基准价
+                顺便将本次实际成交价（<b className="num">{form.price.toFixed(3)} 元</b>）同步更新并锁定为该标的网格起始基准价
               </span>
             </label>
             <div className="text-[10px] muted mt-1 pl-[22px] leading-relaxed">
@@ -1705,11 +1716,37 @@ export default function LedgerPage() {
         }
       >
         <div
+          className="rounded-[8px] p-2.5 mb-3 flex items-center justify-between gap-2 flex-wrap"
+          style={{ background: 'var(--base-bg)', border: '1.5px solid var(--base)' }}
+        >
+          <div className="text-[11px] leading-relaxed min-w-0">
+            <div className="font-semibold flex items-center gap-1" style={{ color: 'var(--base)' }}>
+              <Lock size={12} /> 基准价已锁定，不随 30 秒实时行情 / 1m 同步变动
+            </div>
+            <div className="muted text-[10.5px]">
+              若旧版本曾被实时价覆盖，可一键恢复为底仓实际成交均价；保存后才生效并锁定为新基准。
+            </div>
+          </div>
+          <button
+            className="btn btn-primary h-8 shrink-0"
+            disabled={!(editBaseAvg > 0)}
+            title={
+              editBaseAvg > 0
+                ? `一键把基准价对齐到底仓实际成交均价 ${editBaseAvg.toFixed(3)}（点保存后生效）`
+                : '还没有底仓成交记录，无法对齐'
+            }
+            onClick={() => editBaseAvg > 0 && setDraftBase(editBaseAvg)}
+          >
+            <RotateCcw size={12} /> 使用底仓实际成交均价（{editBaseAvg > 0 ? editBaseAvg.toFixed(3) : '—'}）
+          </button>
+        </div>
+
+        <div
           className="rounded-[7px] p-2.5 mb-3 text-[10.5px] muted leading-relaxed"
           style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
         >
           保存后<b style={{ color: 'var(--text)' }}>不会删除或重算任何已录入/已配对的历史流水</b>
-          ；只同步更新该标的后续的「网格清单」触发价与条件单参数卡、「K 线复盘」大小网水平虚线与破网预警，以及接下来 5
+          ；只同步更新该标的后续的「网格清单」触发价与条件单参数卡、「K 线复盘」大小网水平虚线与破网预警，以及接下来 1
           分钟 K 线增量自动记账使用的新档位（保留 <span className="mono">lastSyncedAt</span>，不回溯重复记账）。
         </div>
 
@@ -1728,21 +1765,15 @@ export default function LedgerPage() {
             </div>
             <button
               className="btn h-[30px]"
+              title="仅填入草稿，点保存后才会把基准价改写为新值并锁定"
               onClick={() => editComp && setDraftBase(editComp.meta.refPrice)}
             >
               用当前现价 {editComp?.meta.refPrice.toFixed(3) ?? ''}
             </button>
-            <button
-              className="btn h-[30px]"
-              disabled={!(editBaseAvg > 0)}
-              title={editBaseAvg > 0 ? '取当前已录入底仓的成交均价' : '还没有底仓成交记录'}
-              onClick={() => setDraftBase(editBaseAvg)}
-            >
-              用底仓实际成交均价 {editBaseAvg > 0 ? editBaseAvg.toFixed(3) : '—'}
-            </button>
           </div>
           <div className="text-[10px] muted mt-1 leading-relaxed num">
-            当前基准 {editComp?.basePrice.toFixed(3) ?? '—'} · 现价 {editComp?.meta.refPrice.toFixed(3) ?? '—'} · 启用时基准{' '}
+            <Lock size={9} className="inline mr-0.5" style={{ color: 'var(--base)' }} />
+            当前基准 {editComp?.basePrice.toFixed(3) ?? '—'}（已锁定） · 现价 {editComp?.meta.refPrice.toFixed(3) ?? '—'} · 启用时基准{' '}
             {editPlan?.startPrice ? editPlan.startPrice.toFixed(3) : '—'} · 底仓均价{' '}
             {editBaseAvg > 0 ? editBaseAvg.toFixed(3) : '—'}
           </div>

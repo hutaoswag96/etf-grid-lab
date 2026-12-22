@@ -43,6 +43,8 @@ export function makePlan(code: string, riskMode: RiskMode, weightPct = 0, enable
     smallAuto: true,
     largeAuto: true,
     enabled,
+    // 基准价在标的创建/启用这一刻即冻结（之后只由「微调」保存或录底仓勾选同步改写）
+    startPrice: meta && meta.refPrice > 0 ? Number(meta.refPrice.toFixed(4)) : undefined,
   }
 }
 
@@ -71,11 +73,15 @@ export function computeEtfPlan(
   // 实盘微调（plan.live）优先级最高，且不改写历史成交，只影响之后的触发线
   const live = applyLive ? plan.live : undefined
   const grid = effectiveGrid(plan, meta, riskMode)
-  const anchorRef =
-    applyLive && plan.startPrice && plan.startPrice > 0 ? plan.startPrice : meta.refPrice
-  const basePrice = live?.basePrice && live.basePrice > 0 ? live.basePrice : anchorRef
+  // 实盘基准价永久冻结：只认 live.basePrice（用户微调/录底仓同步）→ 启用时锁定的 startPrice；
+  // 绝不回退到会随 30 秒实时快照/1m 同步变化的 meta.refPrice（现价只用于算市值、浮盈、破网距离）
+  const liveBase = live?.basePrice && live.basePrice > 0 ? live.basePrice : undefined
+  const startAnchor = plan.startPrice && plan.startPrice > 0 ? plan.startPrice : undefined
+  const frozenBase = applyLive ? (liveBase ?? startAnchor) : undefined
+  const basePrice = frozenBase ?? meta.refPrice
   const basePriceAdjusted =
-    live?.basePrice != null && Math.abs(live.basePrice - anchorRef) > 1e-9
+    applyLive && liveBase != null && Math.abs(liveBase - (startAnchor ?? meta.refPrice)) > 1e-9
+  const basePriceLocked = applyLive && frozenBase !== undefined
 
   const smallSpec = {
     ...grid.small,
@@ -182,6 +188,7 @@ export function computeEtfPlan(
     largeCount: largeGrids.length,
     basePrice: round4(basePrice),
     basePriceAdjusted,
+    basePriceLocked,
     turnComp,
     smallGrids,
     largeGrids,

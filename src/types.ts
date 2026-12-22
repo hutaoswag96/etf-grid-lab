@@ -438,10 +438,12 @@ export interface EtfComputation {
   /** 生效的小网步长 / 格数 */
   smallStep: number
   smallCount: number
-  /** 实盘生效的网格起始基准价（live.basePrice → 启用时 startPrice → 当前参考价） */
+  /** 实盘生效的网格起始基准价（live.basePrice → 启用时冻结的 startPrice；现价只用于市值/浮盈/破网） */
   basePrice: number
-  /** 基准价是否已按实盘微调（区别于启用时/参考价） */
+  /** 基准价是否已按实盘微调（区别于启用时锁定值） */
   basePriceAdjusted: boolean
+  /** 实盘基准价是否已冻结锁定（不随实时快照/1m K 线同步变动） */
+  basePriceLocked: boolean
   /** 生效的拐点补偿比例（0 表示未开启；开启后各档触发线已按补偿后价格生成） */
   turnComp: number
   /** 生效的大网步长 / 格数 */

@@ -1,6 +1,6 @@
 import type { AutoSyncState, DataPort, PoolSnapshot, Strategy, Trade } from '../types'
 import { makePlan } from './engine'
-import { CLASSIC_TEMPLATE } from './demoData'
+import { CLASSIC_TEMPLATE, ETF_MAP } from './demoData'
 import { allocatePlans } from './allocate'
 import { matchTrades } from './trade'
 
@@ -45,6 +45,16 @@ export const storage = {
       if (parsed.allocMode === 'balanced') {
         parsed.plans = allocatePlans(parsed.plans, 'balanced')
       }
+      // 基准价冻结迁移：旧存档里已启用但缺 startPrice 的标的，用当前参考价一次性冻结；
+      // 之后实时快照/1m 同步只改 meta.refPrice，不再影响 basePrice（如曾被旧版覆盖，可在「微调」一键对齐底仓成交均价）
+      parsed.plans = parsed.plans.map((p) => {
+        if (!p.enabled) return p
+        if (p.live?.basePrice && p.live.basePrice > 0) return p
+        if (p.startPrice && p.startPrice > 0) return p
+        const px = ETF_MAP[p.code]?.refPrice
+        if (!(px && px > 0)) return p
+        return { ...p, startPrice: Number(px.toFixed(4)) }
+      })
       return parsed
     } catch {
       return createDefaultStrategy()
