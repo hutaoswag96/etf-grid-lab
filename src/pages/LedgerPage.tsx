@@ -1009,7 +1009,9 @@ export default function LedgerPage() {
                         style={{ color: t.source === 'auto' ? 'var(--small)' : 'var(--muted)' }}
                         title={t.note}
                       >
-                        {SOURCE_LABEL[t.source]}
+                        {t.source === 'auto' && t.note?.includes('(5m K线)')
+                          ? '自动同步 (5m K线·兜底)'
+                          : SOURCE_LABEL[t.source]}
                       </div>
                     )}
                   </td>
