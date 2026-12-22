@@ -92,15 +92,17 @@ export const storage = {
   loadAutoSync(): AutoSyncState {
     try {
       const raw = localStorage.getItem(K_AUTOSYNC)
-      if (!raw) return { autoOnOpen: false, codes: {} }
+      if (!raw) return { autoOnOpen: false, autoRefresh: true, codes: {} }
       const parsed = JSON.parse(raw) as AutoSyncState
       return {
         autoOnOpen: Boolean(parsed?.autoOnOpen),
+        // 老存档默认打开实时快照；用户关掉后持久化保持关闭
+        autoRefresh: parsed?.autoRefresh !== false,
         enabledAt: parsed?.enabledAt,
         codes: parsed?.codes && typeof parsed.codes === 'object' ? parsed.codes : {},
       }
     } catch {
-      return { autoOnOpen: false, codes: {} }
+      return { autoOnOpen: false, autoRefresh: true, codes: {} }
     }
   },
   saveAutoSync(s: AutoSyncState) {
@@ -114,6 +116,7 @@ export const storage = {
     localStorage.removeItem(K_STRATEGY)
     localStorage.removeItem(K_TRADES)
     localStorage.removeItem(K_AUTOSYNC)
+    localStorage.removeItem('etf-grid-lab:quotes:v1')
   },
 }
 

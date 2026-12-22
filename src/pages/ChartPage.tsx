@@ -20,7 +20,7 @@ const LABEL_GAP = 16
 const LABEL_H = 14
 
 export default function ChartPage() {
-  const { livePortfolio: portfolio, ui, pal, trades, matched, pool } = useStore()
+  const { livePortfolio: portfolio, ui, pal, trades, matched, pool, autoSync, quoteAt } = useStore()
   const [showSmall, setShowSmall] = useState(true)
   const [showLarge, setShowLarge] = useState(true)
 
@@ -28,7 +28,9 @@ export default function ChartPage() {
   const meta = active?.meta
   const bars = useMemo(() => (meta ? klineOf(meta.code) : []), [meta])
 
-  const last = bars.length ? bars[bars.length - 1].close : 0
+  // 破网预警用实时快照现价（通道 A），未拉到快照时回落到 K 线末根收盘
+  const last = meta?.refPrice && meta.refPrice > 0 ? meta.refPrice : bars.length ? bars[bars.length - 1].close : 0
+  const liveQuote = active ? autoSync.codes[active.code]?.quote : undefined
 
   /* ------------------------------ 预警 ------------------------------ */
   const risks = useMemo<RiskItem[]>(() => {
@@ -344,12 +346,19 @@ export default function ChartPage() {
             )}
           </div>
           <div className="min-w-0 flex-1">
-            <div className="text-[12px] font-semibold">
-              {danger.length
-                ? `风控预警（${danger.length} 项高危${warn.length ? ` / ${warn.length} 项提示` : ''}）`
-                : warn.length
-                  ? `风控提示（${warn.length} 项）`
-                  : '格网健康：当前价距大小网下限均有 ≥2 格缓冲，共用池占用正常'}
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="text-[12px] font-semibold">
+                {danger.length
+                  ? `风控预警（${danger.length} 项高危${warn.length ? ` / ${warn.length} 项提示` : ''}）`
+                  : warn.length
+                    ? `风控提示（${warn.length} 项）`
+                    : '格网健康：当前价距大小网下限均有 ≥2 格缓冲，共用池占用正常'}
+              </div>
+              <span className="text-[10px] muted num shrink-0" title={quoteAt ? '现价来自盘中实时快照（每 30 秒）' : '现价来自 K 线末根收盘'}>
+                {liveQuote && quoteAt
+                  ? `实时快照 ${new Date(liveQuote.at).toLocaleTimeString('zh-CN')} · ${liveQuote.price.toFixed(3)} · ${liveQuote.changePct >= 0 ? '+' : ''}${liveQuote.changePct.toFixed(2)}%`
+                  : '现价：K 线末根收盘'}
+              </span>
             </div>
             <div className="mt-1 space-y-[3px]">
               {[...danger, ...warn].slice(0, 4).map((r, i) => (

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
+  AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
   BookOpen,
@@ -12,6 +13,7 @@ import {
   MoreHorizontal,
   Pencil,
   Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
@@ -24,13 +26,14 @@ import type { EtfComputation, EtfPlan, LiveStrategy, NetKind, Side, Trade } from
 import { Card, SectionHeader, Segmented, Select, NumberField, Modal, Toggle, useToast, Badge } from '../components/ui'
 import { ETF_MAP } from '../lib/demoData'
 import { calcFee, money, pct, round2 } from '../lib/fee'
+import { isTradingNow } from '../lib/marketData'
 import { openPositionShares } from '../lib/trade'
 import { computePool } from '../lib/trade'
 
 const NET_LABEL: Record<NetKind, string> = { base: '底仓', small: '小网', large: '大网' }
 const NET_COLOR: Record<NetKind, string> = { base: 'var(--base)', small: 'var(--small)', large: 'var(--large)' }
 const SOURCE_LABEL: Record<string, string> = {
-  auto: '自动同步 (5m K线)',
+  auto: '自动同步 (1m K线)',
   calibrate: '持仓校准',
   demo: '演示数据',
   import: 'CSV 导入',
@@ -129,8 +132,12 @@ export default function LedgerPage() {
     autoSync,
     autoSyncing,
     syncReport,
+    quoteAt,
+    refreshLiveQuotes,
     syncFiveMin,
+    syncFullToday,
     setAutoOnOpen,
+    setAutoRefresh,
     calibratePositions,
     ui,
     setLiveStrategy,
@@ -199,7 +206,7 @@ export default function LedgerPage() {
     const sorted = [...trades].sort((a, b) => new Date(b.time).getTime() - new Date(a.time).getTime())
     return sorted.map((t) => {
       const amount = round2(t.price * t.shares)
-      // 普通底仓不占用备用金池（池变动记 0）；5m 自动高抛/回落买回动用底仓，卖出净额回池、买回从池扣款
+      // 普通底仓不占用备用金池（池变动记 0）；自动高抛/回落买回动用底仓，卖出净额回池、买回从池扣款
       const autoBase = t.net === 'base' && t.source === 'auto'
       const flowsPool = t.net !== 'base' || autoBase
       const delta = flowsPool ? (t.side === 'buy' ? -(amount + t.fee) : amount - t.fee) : 0
@@ -249,7 +256,27 @@ export default function LedgerPage() {
   const shownFlows = filterCode ? poolFlows.filter((t) => t.code === filterCode) : poolFlows
   const shownMatches = filterCode ? matched.matches.filter((m) => m.code === filterCode) : matched.matches
 
-  /* ---------- 5 分钟自动记账：打开页面自动同步一次 ---------- */
+  /* ---------- 双通道展示：实时快照 / 1m 覆盖 ---------- */
+  const tradingNow = isTradingNow()
+  const warnedCodes = livePortfolio.etfs.filter((e) => autoSync.codes[e.code]?.coverage?.warning)
+  const coverageText = (code: string) => {
+    const c = autoSync.codes[code]?.coverage
+    const st = autoSync.codes[code]
+    const ts = c?.toTs ?? (st?.lastSyncedAt ? Date.parse(st.lastSyncedAt) : NaN)
+    const when = Number.isFinite(ts)
+      ? new Date(ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+      : '未同步'
+    if (!c && !st?.lastSyncedAt) return `${code} · 未同步`
+    const mode =
+      c?.mode === '1m+5m'
+        ? '1m 精细 + 5m 补缺'
+        : c?.mode === '5m'
+          ? '5m 兜底'
+          : '1m 精细模式'
+    return `${code} · 已同步至 ${when} · ${mode}`
+  }
+
+  /* ---------- 1 分钟自动记账：打开页面自动同步一次 ---------- */
   const openSharesMap = useMemo(() => openPositionShares(matched), [matched])
 
   /* ---------- 当前运行中实盘策略（按吸顶切换栏的 activeCode 联动） ---------- */
@@ -343,7 +370,7 @@ export default function LedgerPage() {
       `拐点补偿${liveDraft.turnCompOn ? ` ${(turnComp * 100).toFixed(2)}%` : '关'}（历史流水不变）`
     setLiveStrategy(editComp.code, live, summary)
     setLiveOpen(false)
-    toast.show('已保存实盘微调：历史流水未改动，网格清单/条件单/K线/5m自动记账的后续触发线已同步')
+    toast.show('已保存实盘微调：历史流水未改动，网格清单/条件单/K线/1m自动记账的后续触发线已同步')
   }
 
   const formBasePrice = livePortfolio.etfs.find((e) => e.code === form.code)?.basePrice ?? ETF_MAP[form.code]?.refPrice ?? 0
@@ -550,7 +577,7 @@ export default function LedgerPage() {
                         >
                           <b>拐点补偿 {(comp.turnComp * 100).toFixed(2)}%</b>：真实买入触发线 = 理论买入价 × (1 −{' '}
                           {(comp.turnComp * 100).toFixed(2)}%)，真实卖出触发线 = 理论卖出价 × (1 +{' '}
-                          {(comp.turnComp * 100).toFixed(2)}%)。网格清单、条件单参数卡、K 线复盘水平线与 5m
+                          {(comp.turnComp * 100).toFixed(2)}%)。网格清单、条件单参数卡、K 线复盘水平线与 1m
                           自动记账均已按补偿后的真实触发线联动。
                         </div>
                       )}
@@ -579,50 +606,85 @@ export default function LedgerPage() {
         )}
       </Card>
 
-      {/* ====================== 5 分钟 K 线自动记账（一行紧凑工具条，可展开说明） ====================== */}
+      {/* ====================== 双层行情：A 实时快照 + B 1m 精细回放 ====================== */}
       <Card pad={false}>
+        {/* 通道 A：盘中实时快照（交易时段 30 秒） */}
         <div className="px-3.5 py-2 flex items-center gap-x-2.5 gap-y-1.5 flex-wrap">
           <span className="section-title flex items-center gap-1.5 shrink-0">
-            <Activity size={14} style={{ color: 'var(--base)' }} /> 5m 自动记账
-            <Badge color="var(--base)" bg="var(--base-bg)">
-              半自动 / 全自动
-            </Badge>
+            <Radio size={14} style={{ color: 'var(--cash)' }} /> 实时快照
+            <Badge color="var(--cash)" bg="var(--cash-bg)">30 秒</Badge>
+          </span>
+          <span className="text-[10.5px] muted num">
+            {quoteAt ? `最近刷新 ${new Date(quoteAt).toLocaleTimeString('zh-CN')}` : '尚未刷新'}
+            {' · '}
+            {tradingNow ? '交易时段 · 自动轮询中' : '非交易时段 · 暂停轮询'}
           </span>
           <div className="flex items-center gap-x-1.5 gap-y-1 flex-wrap text-[10.5px] num min-w-0">
             {livePortfolio.etfs.map((e) => {
-              const st = autoSync.codes[e.code]
+              const q = autoSync.codes[e.code]?.quote
+              if (!q) return null
               return (
                 <span
                   key={e.code}
                   className="px-1.5 py-0.5 rounded-[5px] inline-flex items-center gap-1"
                   style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
-                  title={
-                    st?.lastSyncedAt
-                      ? `最后回放 ${new Date(st.lastSyncedAt).toLocaleString('zh-CN')}${st.lastAdded ? ` · 新增 ${st.lastAdded} 笔` : ''}`
-                      : '尚未回放'
-                  }
+                  title={`当日 ${q.low.toFixed(3)} ~ ${q.high.toFixed(3)} · ${new Date(q.at).toLocaleTimeString('zh-CN')}`}
                 >
-                  <span className="mono" style={{ color: 'var(--text)' }}>
-                    {e.code}
+                  <span className="mono" style={{ color: 'var(--text)' }}>{e.code}</span>
+                  <b>{q.price.toFixed(3)}</b>
+                  <span style={{ color: q.changePct >= 0 ? 'var(--up)' : 'var(--down)' }}>
+                    {q.changePct >= 0 ? '+' : ''}{q.changePct.toFixed(2)}%
                   </span>
-                  {st?.lastSyncedAt ? (
-                    <span className="muted">
-                      {new Date(st.lastSyncedAt).toLocaleString('zh-CN', {
-                        month: '2-digit',
-                        day: '2-digit',
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </span>
-                  ) : (
-                    <span style={{ color: 'var(--warn)' }}>未同步</span>
-                  )}
+                </span>
+              )
+            })}
+          </div>
+          <div className="ml-auto flex items-center gap-1.5 flex-wrap shrink-0">
+            <Toggle
+              checked={autoSync.autoRefresh !== false}
+              onChange={(v) => {
+                setAutoRefresh(v)
+                toast.show(v ? '已开启：交易时段每 30 秒刷新现价 / 高低 / 涨跌幅' : '已关闭自动刷新（仍可手动点「刷新」）')
+              }}
+              label="自动刷新"
+            />
+            <button
+              className="btn h-7"
+              onClick={async () => {
+                const n = await refreshLiveQuotes()
+                toast.show(n ? `已刷新 ${n} 只标的的实时快照` : '快照获取失败，稍后重试')
+              }}
+              title="立即拉取最新现价 / 当日最高最低 / 涨跌幅"
+            >
+              <RefreshCw size={12} /> 刷新
+            </button>
+          </div>
+        </div>
+
+        {/* 通道 B：1m 精细回放 + 自动记账 */}
+        <div
+          className="px-3.5 py-2 flex items-center gap-x-2.5 gap-y-1.5 flex-wrap"
+          style={{ borderTop: '1px solid var(--border)' }}
+        >
+          <span className="section-title flex items-center gap-1.5 shrink-0">
+            <Activity size={14} style={{ color: 'var(--base)' }} /> 1m 自动记账
+            <Badge color="var(--base)" bg="var(--base-bg)">精细回放</Badge>
+          </span>
+          <div className="flex items-center gap-x-1.5 gap-y-1 flex-wrap text-[10.5px] num min-w-0">
+            {livePortfolio.etfs.map((e) => {
+              const st = autoSync.codes[e.code]
+              const c = st?.coverage
+              return (
+                <span
+                  key={e.code}
+                  className="px-1.5 py-0.5 rounded-[5px] inline-flex items-center gap-1"
+                  style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
+                  title={coverageText(e.code) + (c?.warning ? ` · ${c.warning}` : '')}
+                >
+                  <span>{coverageText(e.code)}</span>
                   {!!st?.lastAdded && <span style={{ color: 'var(--cash)' }}>+{st.lastAdded}</span>}
-                  {st?.lastError && (
-                    <span style={{ color: 'var(--danger)' }} title={st.lastError}>
-                      !
-                    </span>
-                  )}
+                  {!!c?.missingMinutes && <span style={{ color: 'var(--warn)' }}>缺 {c.missingMinutes} 根</span>}
+                  {st?.lastError && <span style={{ color: 'var(--danger)' }} title={st.lastError}>!</span>}
                 </span>
               )
             })}
@@ -633,7 +695,7 @@ export default function LedgerPage() {
               checked={autoSync.autoOnOpen}
               onChange={(v) => {
                 setAutoOnOpen(v)
-                toast.show(v ? '已开启：每次打开实盘页自动同步 5 分钟行情' : '已关闭「打开页面自动同步」')
+                toast.show(v ? '已开启：每次打开实盘页自动同步 1 分钟行情' : '已关闭「打开页面自动同步」')
               }}
               label="打开自动同步"
             />
@@ -644,9 +706,20 @@ export default function LedgerPage() {
                 const r = await syncFiveMin()
                 toast.show(r.message)
               }}
-              title="只回放上次同步之后的新 5 分钟 K 线并自动记账"
+              title="只回放上次同步之后的新 1 分钟 K 线并自动记账"
             >
               <RefreshCw size={12} className={autoSyncing ? 'animate-spin' : ''} /> {autoSyncing ? '同步中…' : '同步'}
+            </button>
+            <button
+              className="btn h-7"
+              disabled={autoSyncing}
+              onClick={async () => {
+                const r = await syncFullToday()
+                toast.show(r.message)
+              }}
+              title="补拉当日 09:30 至今全部 1 分钟柱并校验完整性；按分钟时间戳去重，不重复记账"
+            >
+              <Database size={12} /> 补拉今日全部 1m
             </button>
             <button className="btn h-7" onClick={openCalibrate} title="按券商 App 实际持仓份数一键抹平差异">
               <Pencil size={12} /> 校准
@@ -661,18 +734,42 @@ export default function LedgerPage() {
             </button>
           </div>
         </div>
+
+        {warnedCodes.length > 0 && (
+          <div
+            className="px-3.5 py-2 flex items-start gap-2 text-[10.5px] leading-relaxed"
+            style={{ background: 'var(--large-bg)', borderTop: '1px solid rgba(245,158,11,0.35)' }}
+          >
+            <AlertTriangle size={13} style={{ color: 'var(--warn)', flexShrink: 0, marginTop: 1 }} />
+            <div className="min-w-0 flex-1">
+              <b style={{ color: 'var(--warn)' }}>部分分钟数据缺失</b>：{warnedCodes.map((e) => e.code).join('、')} 已用 5m/实时价兜底，可点重试。
+              <button
+                className="btn btn-ghost h-5 px-1.5 ml-1 text-[10px]"
+                style={{ color: 'var(--warn)' }}
+                disabled={autoSyncing}
+                onClick={() => void syncFullToday()}
+              >
+                重试
+              </button>
+            </div>
+          </div>
+        )}
+
         {syncExpanded && (
           <div
             className="px-3.5 py-2.5 text-[10.5px] muted leading-relaxed space-y-1.5"
             style={{ borderTop: '1px solid var(--border)' }}
           >
             <div>
-              只拉取已启用标的的 5 分钟 K 线：阴线按 open→high→low→close、阳线按 open→low→high→close 逐根回放网格触发；
-              向下档买入占用共用池、卖出本金+利润回流；基准价上方的向上高抛档在底仓充足（扣减后仍 ≥ 最小底仓保留份数）时自动卖出底仓并把资金回流进池，回落到上一格自动买回补回底仓。
-              自动流水标记「自动同步 (5m K线)」，可随时改价或删除；同步时顺带用最新一根 5 分钟 K 线收盘价刷新现价。
+              通道 B：东方财富 <span className="mono">klt=1 &amp; fqt=1</span> 逐分钟回放（分时 trends2 兜底），最近 5 天用 1m、更早缺口自动用 5m 补齐。
+              阴线按 open→high→low→close、阳线按 open→low→high→close 逐根触发；向下档买入占用共用池、向上高抛档动用底仓并回落买回。
+              自动流水标记「自动同步 (1m K线)」，按「标的 + 档位 + 分钟时间戳 + 方向」去重，不重复记账。
+            </div>
+            <div>
+              通道 A 只在交易时段每 30 秒拉现价 / 当日高低 / 涨跌幅，刷新页面各处现价与破网预警条，不写成交流水。
             </div>
             {syncReport && (
-              <div style={{ color: syncReport.failed ? 'var(--warn)' : 'var(--cash)' }}>
+              <div style={{ color: syncReport.failed || syncReport.warnings ? 'var(--warn)' : 'var(--cash)' }}>
                 最近同步 {new Date(syncReport.at).toLocaleTimeString('zh-CN')} · {syncReport.message}
                 {syncReport.stats
                   .filter((x) => x.scanned > 0)
@@ -683,7 +780,10 @@ export default function LedgerPage() {
             <div>
               回放起点：上次已同步时间 ＞ 策略启用时间
               {autoSync.enabledAt ? `（${new Date(autoSync.enabledAt).toLocaleString('zh-CN')}）` : '（未记录时默认从当日 00:00 起）'}
-              ；每只标的分开记录最后回放时间，只增量回放更新的 5 分钟 K 线；多日未同步时自动加大拉取条数并按时间顺序完整遍历，不重复记账、不漏柱。
+              ；每只标的分开记录最后回放时间，只增量回放更新的分钟柱；多日未打开时自动补更早的 5m 缺口，按时间顺序完整遍历，不重复记账、不漏柱。
+            </div>
+            <div>
+              实盘校准边界：月底可用券商交割单 CSV「导入交割单」一键抹平极端秒级插针/滑点误差；单笔误差点流水行尾 ✏️ 校对成交价 / 份数 / 手续费 / 时间。
             </div>
           </div>
         )}
@@ -1381,7 +1481,7 @@ export default function LedgerPage() {
               {NET_LABEL[editing.net]} · {editing.side === 'buy' ? '买入' : '卖出'}
               {editing.source === 'auto' && (
                 <Badge color="var(--small)" bg="rgba(99,102,241,0.12)">
-                  自动同步 (5m K线)
+                  自动同步 (1m K线)
                 </Badge>
               )}
               <div className="muted mt-1 text-[10.5px]">

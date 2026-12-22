@@ -14,12 +14,12 @@ import { calcFee, round2 } from './fee'
 import { computePool, matchTrades } from './trade'
 
 /* ============================================================================
- * 5 分钟 K 线半自动 / 全自动记账引擎
+ * 1 分钟 K 线半自动 / 全自动记账引擎（5m 仅作更早缺口兜底）
  *
- *  只处理当前已启用策略的 ETF（通常 3–5 只），且只回放 since 之后的新 5m K 线：
+ *  只处理当前已启用策略的 ETF（通常 3–5 只），且只回放 since 之后的新分钟柱：
  *    since = 该标的 lastSyncedAt ＞ 策略 enabledAt ＞ 当日 00:00（北京时间）
  *
- *  每根 5m K 线的路径顺序：
+ *  每根 K 线的路径顺序：
  *    阴线（close < open）： open → high → low → close（先卖后买）
  *    阳线（close ≥ open）： open → low → high → close（先买后卖）
  *  相邻点之间（按价格穿越顺序成交）：
@@ -30,8 +30,8 @@ import { computePool, matchTrades } from './trade'
  *           ② 待触发的向下档位触及 buyPrice 且共用池可用余额 / 抽水上限充足时记买入并占用池
  *
  *  小网（等比）与大网（等差）各自维护 fixed 每笔份数，买入后该档进入 held，
- *  卖出后移除；所有自动流水标记 source='auto'、note 以「自动同步 (5m K线)」开头，
- *  写入前按确定性 id 去重，避免重复记账。
+ *  卖出后移除；所有自动流水标记 source='auto'、note 以「自动同步 (1m K线)」开头，
+ *  写入前按确定性 id（标+档位+分钟时间戳+方向）去重，避免重复记账。
  * ==========================================================================*/
 
 const NET_LABEL: Record<'small' | 'large', string> = { small: '小网', large: '大网' }
@@ -51,6 +51,11 @@ function fmtBarTime(bar: FiveMinBar): string {
   return hm ? `${hm[1]}:${hm[2]}` : new Date(bar.ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
 }
 
+/** 流水备注里标明真实粒度：1m 精细 / 5m 兜底 */
+function barTag(bar: FiveMinBar): string {
+  return bar.granularity === 1 ? '1m' : '5m'
+}
+
 export interface CodeSyncStat {
   code: string
   scanned: number
@@ -59,6 +64,12 @@ export interface CodeSyncStat {
   skippedPool: number
   lastBar?: string
   error?: string
+  /** 实际覆盖模式与完整性（来自数据通道） */
+  mode?: '1m' | '1m+5m' | '5m'
+  oneMinCount?: number
+  fiveMinCount?: number
+  missingMinutes?: number
+  warning?: string
 }
 
 export interface ReplayInput {
@@ -66,9 +77,11 @@ export interface ReplayInput {
   portfolio: PortfolioResult
   trades: Trade[]
   state: AutoSyncState
-  /** 已成功抓取的 5m K 线（key=code）；抓取失败的标的缺省或由 failedCodes 标出 */
+  /** 已成功抓取的分钟柱（key=code，1m 优先 + 5m 补缺）；失败标的由 failedCodes 标出 */
   barsByCode: Record<string, FiveMinBar[] | undefined>
   failedCodes?: string[]
+  /** 每只标的的实际覆盖范围（可选，写入同步状态供 UI 展示） */
+  coverageByCode?: Record<string, import('../types').BarCoverage | undefined>
   now?: number
 }
 
@@ -123,9 +136,18 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
     stats.push(stat)
 
     if (failed.has(code) || input.barsByCode[code] === undefined) {
-      stat.error = '5分钟K线获取失败'
+      stat.error = '1分钟/5分钟K线获取失败'
       nextCodes[code] = { ...prevState, lastRunAt: runIso, lastError: stat.error }
       continue
+    }
+
+    const cov = input.coverageByCode?.[code]
+    if (cov) {
+      stat.mode = cov.mode
+      stat.oneMinCount = cov.oneMinCount
+      stat.fiveMinCount = cov.fiveMinCount
+      stat.missingMinutes = cov.missingMinutes
+      stat.warning = cov.warning
     }
 
     // 该标的起点：优先上次已同步（精确到最后一根已处理K线），其次策略启用时间，最后当日 00:00
@@ -208,7 +230,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
       if (allIds.has(id)) return null
       const note =
         opts?.note ??
-        `自动同步 (5m K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档${side === 'buy' ? '买入' : '卖出'} @ ${fmtBarTime(bar)}`
+        `自动同步 (${barTag(bar)} K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档${side === 'buy' ? '买入' : '卖出'} @ ${fmtBarTime(bar)}`
       const trade: Trade = {
         id,
         strategyId: strategy.id,
@@ -262,7 +284,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
           if (baseHeld - shares < minKeep - 1e-9) continue
           const trade = pushAuto(lv, 'sell', bar, shares, {
             net: 'base',
-            note: `自动同步 (5m K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档高抛卖出（动用底仓） @ ${fmtBarTime(bar)}`,
+            note: `自动同步 (${barTag(bar)} K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档高抛卖出（动用底仓） @ ${fmtBarTime(bar)}`,
           })
           if (!trade) continue
           const proceedsNet = round2(lv.sellPrice * shares - trade.fee)
@@ -312,7 +334,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
           }
           const trade = pushAuto(lv, 'buy', bar, shares, {
             net: 'base',
-            note: `自动同步 (5m K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档回落买回（补回底仓） @ ${fmtBarTime(bar)}`,
+            note: `自动同步 (${barTag(bar)} K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档回落买回（补回底仓） @ ${fmtBarTime(bar)}`,
           })
           if (!trade) continue
           addAvail(code, -cost)
@@ -378,6 +400,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
       upHeld,
       lastRunAt: runIso,
       lastAdded: stat.buys + stat.sells,
+      ...(cov ? { coverage: cov } : {}),
     }
     delete nextState.lastError
     if (Number.isFinite(lastSyncedTs)) nextState.lastSyncedAt = new Date(lastSyncedTs).toISOString()
@@ -391,3 +414,6 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
     stats,
   }
 }
+
+/** 语义化别名：主数据源已升级为 1m，保留旧函数名兼容既有调用 */
+export const replayIntraday = replayFiveMin

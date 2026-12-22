@@ -1,11 +1,11 @@
 import { useState } from 'react'
-import { ArrowDownRight, ArrowUpRight, Check, ChevronDown, ChevronUp, Lock, Moon, Sun, Unlock } from 'lucide-react'
+import { ArrowDownRight, ArrowUpRight, Check, ChevronDown, ChevronUp, Lock, Moon, Radio, Sun, Unlock } from 'lucide-react'
 import { useStore } from '../store'
 import { money, round2 } from '../lib/fee'
 import { ETF_MAP } from '../lib/demoData'
 
 export function TopBar() {
-  const { ui, setUi, strategy, updateStrategy, toggleFocusLock } = useStore()
+  const { ui, setUi, strategy, updateStrategy, toggleFocusLock, autoSync, quoteAt } = useStore()
   const titles: Record<string, { t: string; s: string }> = {
     generator: { t: '组合策略生成器', s: '估值分位驱动底仓 · 大小交叉双网格' },
     orders: { t: '网格清单 & 条件单助手', s: '等比小网 / 等差大网 · 100 份整数倍委托' },
@@ -20,9 +20,19 @@ export function TopBar() {
         <p className="text-[11.5px] muted mt-0.5 truncate">{cur.s}</p>
       </div>
       <div className="flex items-center gap-2 shrink-0">
-        <div className="hidden lg:flex items-center gap-1.5 text-[10.5px] muted">
-          <Check size={12} style={{ color: 'var(--cash)' }} />
-          本地已保存
+        <div className="hidden lg:flex items-center gap-2.5 text-[10.5px] muted">
+          <span className="inline-flex items-center gap-1 num" title="实时快照：交易时段每 30 秒刷新现价 / 当日高低 / 涨跌幅">
+            <Radio size={12} style={{ color: autoSync.autoRefresh !== false ? 'var(--cash)' : 'var(--muted)' }} />
+            {autoSync.autoRefresh === false
+              ? '快照已暂停'
+              : quoteAt
+                ? `快照 ${new Date(quoteAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+                : '快照待刷新'}
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <Check size={12} style={{ color: 'var(--cash)' }} />
+            本地已保存
+          </span>
         </div>
         <input
           className="input hidden sm:block"

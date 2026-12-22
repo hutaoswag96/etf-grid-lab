@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import type {
   AllocMode,
   AutoSyncState,
+  BarCoverage,
   ColorScheme,
   EtfCategory,
   EtfMeta,
@@ -32,8 +33,14 @@ import {
   applySeries,
   klineOf,
 } from './lib/demoData'
-import { fetchEtfSeries, fetchFiveMinBars, type FiveMinBar } from './lib/marketData'
-import { replayFiveMin, type CodeSyncStat } from './lib/autosync'
+import {
+  fetchEtfSeries,
+  fetchRealtimeQuotes,
+  fetchReplayBars,
+  isTradingNow,
+  type FiveMinBar,
+} from './lib/marketData'
+import { replayIntraday, type CodeSyncStat } from './lib/autosync'
 import type { PoolSnapshot } from './types'
 
 export type PageKey = 'generator' | 'orders' | 'ledger' | 'chart'
@@ -102,13 +109,21 @@ interface Store {
   deleteTrade: (id: string) => void
   seedDemoTrades: () => void
   clearTrades: () => void
-  /** 5 分钟 K 线自动记账状态与最近一次同步报告 */
+  /** 1 分钟 K 线自动记账状态与最近一次同步报告 */
   autoSync: AutoSyncState
   autoSyncing: boolean
   syncReport: SyncReport | null
-  /** 一键同步已启用标的的 5 分钟 K 线并自动记账（只回放上次同步之后的新柱子） */
+  /** 通道 A 最近一次实时快照时间（ms），0 = 尚未拉取 */
+  quoteAt: number
+  /** 通道 A：交易时段内每 30 秒批量拉取已启用标的现价/高低/涨跌幅 */
+  refreshLiveQuotes: () => Promise<number>
+  /** 通道 B：一键同步已启用标的的 1 分钟 K 线并自动记账（只回放上次同步之后的新柱子） */
   syncFiveMin: () => Promise<SyncReport>
+  /** 补拉今日 09:30 至今全部 1 分钟柱，按时间戳去重，不重复记账 */
+  syncFullToday: () => Promise<SyncReport>
   setAutoOnOpen: (v: boolean) => void
+  /** 实时快照自动刷新开关 */
+  setAutoRefresh: (v: boolean) => void
   /** 确认启用：保存规则并把「策略启用时间」记入自动同步起点（不生成任何成交单） */
   confirmEnable: () => void
   /** 实盘微调策略（基准价/小网/大网/拐点补偿）：只改后续触发线，不删除也不重算历史流水 */
@@ -130,6 +145,10 @@ export interface SyncReport {
   failed: number
   message: string
   stats: CodeSyncStat[]
+  /** 本次是否「补拉今日全部 1m」 */
+  fullToday?: boolean
+  /** 有分钟缺失的标的数 */
+  warnings?: number
 }
 
 const Ctx = createContext<Store | null>(null)
@@ -152,7 +171,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [autoSync, setAutoSync] = useState<AutoSyncState>(() => storage.loadAutoSync())
   const [autoSyncing, setAutoSyncing] = useState(false)
   const [syncReport, setSyncReport] = useState<SyncReport | null>(null)
+  const [quoteAt, setQuoteAt] = useState(0)
   const autoSyncingRef = useRef(false)
+  const quoteBusyRef = useRef(false)
 
   /* ------------------------------ 持久化 ------------------------------ */
   useEffect(() => storage.saveStrategy(strategy), [strategy])
@@ -451,117 +472,216 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setTrades((prev) => prev.filter((t) => t.id !== id))
   }, [])
 
-  /* ---------------------- 5 分钟 K 线自动记账 ---------------------- */
-  const syncFiveMin = useCallback(async (): Promise<SyncReport> => {
-    if (autoSyncingRef.current) {
-      return (
-        syncReport ?? {
+  /* ---------------------- 通道 A：盘中实时快照（30 秒） ---------------------- */
+  const quoteCodesKey = strategy.plans
+    .filter((p) => p.enabled)
+    .map((p) => p.code)
+    .join(',')
+
+  const refreshLiveQuotes = useCallback(async (): Promise<number> => {
+    if (quoteBusyRef.current) return 0
+    const codes = quoteCodesKey ? quoteCodesKey.split(',') : []
+    if (!codes.length) return 0
+    quoteBusyRef.current = true
+    try {
+      const quotes = await fetchRealtimeQuotes(codes)
+      const at = Date.now()
+      for (const [code, q] of Object.entries(quotes)) {
+        const m = ETF_MAP[code]
+        if (!m) continue
+        const next = Number(q.price.toFixed(4))
+        if (!(next > 0)) continue
+        if (Math.abs(m.refPrice - next) >= 1e-9) {
+          updateEtfMeta(code, {
+            refPrice: next,
+            prevClose: q.prevClose || m.prevClose,
+            updatedAt: q.time ?? new Date(at).toISOString(),
+          })
+          invalidateKline(code)
+        } else if (q.prevClose && Math.abs((m.prevClose ?? 0) - q.prevClose) >= 1e-9) {
+          updateEtfMeta(code, { prevClose: q.prevClose })
+        }
+      }
+      const got = Object.keys(quotes).length
+      if (got) {
+        setAutoSync((s) => {
+          let dirty = false
+          const nextCodes = { ...s.codes }
+          const enabled = new Set(quoteCodesKey ? quoteCodesKey.split(',') : [])
+          for (const [code, q] of Object.entries(quotes)) {
+            if (!enabled.has(code)) continue // 只记录已启用标的，避免无关代码堆积
+            nextCodes[code] = {
+              ...nextCodes[code],
+              quote: {
+                price: q.price,
+                high: q.high ?? q.price,
+                low: q.low ?? q.price,
+                changePct: q.changePct ?? 0,
+                at,
+              },
+            }
+            dirty = true
+          }
+          return dirty ? { ...s, codes: nextCodes } : s
+        })
+        setQuoteAt(at)
+      }
+      return got
+    } finally {
+      quoteBusyRef.current = false
+    }
+  }, [quoteCodesKey])
+
+  useEffect(() => {
+    if (!autoSync.autoRefresh) return
+    const tick = () => {
+      if (document.hidden || !isTradingNow()) return
+      void refreshLiveQuotes()
+    }
+    tick()
+    const timer = window.setInterval(tick, 30000)
+    return () => window.clearInterval(timer)
+  }, [autoSync.autoRefresh, refreshLiveQuotes])
+
+  /* ---------------------- 通道 B：1m K 线自动记账（5m 补更早缺口） ---------------------- */
+  const runSync = useCallback(
+    async (fullToday = false): Promise<SyncReport> => {
+      if (autoSyncingRef.current) {
+        return (
+          syncReport ?? {
+            at: new Date().toISOString(),
+            added: 0,
+            buys: 0,
+            sells: 0,
+            failed: 0,
+            message: '正在同步中…',
+            stats: [],
+          }
+        )
+      }
+      autoSyncingRef.current = true
+      setAutoSyncing(true)
+      try {
+        const codes = livePortfolio.etfs.map((e) => e.code)
+        const barsByCode: Record<string, FiveMinBar[] | undefined> = {}
+        const coverageByCode: Record<string, BarCoverage | undefined> = {}
+        const failedCodes: string[] = []
+        const latestClose: Record<string, number> = {}
+        const now = Date.now()
+        const results = await Promise.allSettled(
+          codes.map(async (code) => {
+            // 回放起点始终是 lastSyncedAt（时间戳去重）；补拉只扩大校验窗口，不回溯重复记账
+            const sinceIso = autoSync.codes[code]?.lastSyncedAt ?? autoSync.enabledAt
+            const sinceMs = sinceIso ? Date.parse(sinceIso) : undefined
+            const replay = await fetchReplayBars(code, {
+              sinceMs: Number.isFinite(sinceMs as number) ? sinceMs : undefined,
+              now,
+              fullToday,
+            })
+            return { code, replay }
+          }),
+        )
+        results.forEach((r, i) => {
+          if (r.status === 'fulfilled') {
+            const { code, replay } = r.value
+            barsByCode[code] = replay.bars
+            coverageByCode[code] = replay.coverage
+            // 最新一根 1m 柱收盘价优先，回落到 5m 时也可用
+            const ones = replay.bars.filter((b) => b.granularity === 1)
+            const pool = ones.length ? ones : replay.bars
+            if (pool.length) {
+              const latest = pool.reduce((a, b) => (b.ts > a.ts ? b : a))
+              if (latest.close > 0) latestClose[code] = latest.close
+            }
+          } else failedCodes.push(codes[i])
+        })
+        const out = replayIntraday({
+          strategy,
+          portfolio: livePortfolio,
+          trades,
+          state: autoSync,
+          barsByCode,
+          failedCodes,
+          coverageByCode,
+          now,
+        })
+        const fresh = out.trades.filter((t) => !trades.some((x) => x.id === t.id))
+        if (fresh.length) {
+          setTrades((prev) => {
+            const ids = new Set(prev.map((t) => t.id))
+            const add = fresh.filter((t) => !ids.has(t.id))
+            return add.length ? [...prev, ...add] : prev
+          })
+        }
+        setAutoSync(out.state)
+        for (const [code, close] of Object.entries(latestClose)) {
+          const m = ETF_MAP[code]
+          if (!m) continue
+          const next = Number(close.toFixed(4))
+          if (!(next > 0) || Math.abs(m.refPrice - next) < 1e-9) continue
+          updateEtfMeta(code, { refPrice: next })
+          invalidateKline(code)
+        }
+        const buys = out.stats.reduce((s, x) => s + x.buys, 0)
+        const sells = out.stats.reduce((s, x) => s + x.sells, 0)
+        const failed = out.stats.filter((x) => x.error).length
+        const warnings = out.stats.filter((x) => x.warning).length
+        const added = fresh.length
+        const modes = out.stats.map((x) => x.mode).filter((x): x is NonNullable<typeof x> => Boolean(x))
+        const modeText = modes.includes('1m')
+          ? '1m 精细模式'
+          : modes.includes('1m+5m')
+            ? '1m+5m 补齐'
+            : modes.includes('5m')
+              ? '5m 兜底'
+              : '1m 精细模式'
+        const message =
+          (failed > 0 && added === 0
+            ? `${modeText}：${failed} 只获取失败，本次未产生新记录`
+            : `${fullToday ? '补拉今日 1m：' : ''}${modeText}：新增自动记账 ${added} 笔（买 ${buys} · 卖 ${sells}）${failed ? `，${failed} 只获取失败` : ''}`) +
+          (warnings ? `；${warnings} 只分钟数据缺失（已兜底，可重试）` : '')
+        const report: SyncReport = {
+          at: new Date().toISOString(),
+          added,
+          buys,
+          sells,
+          failed,
+          warnings,
+          fullToday,
+          message,
+          stats: out.stats,
+        }
+        setSyncReport(report)
+        return report
+      } catch (e: any) {
+        const report: SyncReport = {
           at: new Date().toISOString(),
           added: 0,
           buys: 0,
           sells: 0,
           failed: 0,
-          message: '正在同步中…',
+          message: `同步失败：${e?.message ?? e}`,
           stats: [],
         }
-      )
-    }
-    autoSyncingRef.current = true
-    setAutoSyncing(true)
-    try {
-      const codes = livePortfolio.etfs.map((e) => e.code)
-      const barsByCode: Record<string, FiveMinBar[] | undefined> = {}
-      const failedCodes: string[] = []
-      const latestClose: Record<string, number> = {}
-      const now = Date.now()
-      const results = await Promise.allSettled(
-        codes.map(async (code) => {
-          // 多日未同步时，按 lastSyncedAt（或启用时间）距今天数自适应加大拉取条数，避免只拿到最近一段而漏掉中间柱
-          const sinceIso = autoSync.codes[code]?.lastSyncedAt ?? autoSync.enabledAt
-          const sinceMs = sinceIso ? Date.parse(sinceIso) : undefined
-          const bars = await fetchFiveMinBars(code, {
-            sinceMs: Number.isFinite(sinceMs as number) ? sinceMs : undefined,
-            now,
-          })
-          return { code, bars }
-        }),
-      )
-      results.forEach((r, i) => {
-        if (r.status === 'fulfilled') {
-          const bars = r.value.bars
-          barsByCode[r.value.code] = bars
-          // 最新一根 5 分钟 K 线（按时间戳最大者）的收盘价 → 顺手刷新顶部现价
-          if (bars.length) {
-            const latest = bars.reduce((a, b) => (b.ts > a.ts ? b : a))
-            if (latest.close > 0) latestClose[r.value.code] = latest.close
-          }
-        } else failedCodes.push(codes[i])
-      })
-      const out = replayFiveMin({
-        strategy,
-        portfolio: livePortfolio,
-        trades,
-        state: autoSync,
-        barsByCode,
-        failedCodes,
-      })
-      const fresh = out.trades.filter((t) => !trades.some((x) => x.id === t.id))
-      if (fresh.length) {
-        setTrades((prev) => {
-          const ids = new Set(prev.map((t) => t.id))
-          const add = fresh.filter((t) => !ids.has(t.id))
-          return add.length ? [...prev, ...add] : prev
-        })
+        setSyncReport(report)
+        return report
+      } finally {
+        autoSyncingRef.current = false
+        setAutoSyncing(false)
       }
-      setAutoSync(out.state)
-      // 用最新 5 分钟 K 线收盘价刷新现价（K 线头部「最新」/ 现价、策略网格基准价与页面各处同步变化）
-      for (const [code, close] of Object.entries(latestClose)) {
-        const m = ETF_MAP[code]
-        if (!m) continue
-        const next = Number(close.toFixed(4))
-        if (!(next > 0) || Math.abs(m.refPrice - next) < 1e-9) continue
-        updateEtfMeta(code, { refPrice: next })
-        invalidateKline(code)
-      }
-      const buys = out.stats.reduce((s, x) => s + x.buys, 0)
-      const sells = out.stats.reduce((s, x) => s + x.sells, 0)
-      const failed = out.stats.filter((x) => x.error).length
-      const added = fresh.length
-      const message =
-        failed > 0 && added === 0
-          ? `5分钟K线：${failed} 只获取失败，本次未产生新记录`
-          : `同步完成：新增自动记账 ${added} 笔（买 ${buys} · 卖 ${sells}）${failed ? `，${failed} 只获取失败` : ''}`
-      const report: SyncReport = {
-        at: new Date().toISOString(),
-        added,
-        buys,
-        sells,
-        failed,
-        message,
-        stats: out.stats,
-      }
-      setSyncReport(report)
-      return report
-    } catch (e: any) {
-      const report: SyncReport = {
-        at: new Date().toISOString(),
-        added: 0,
-        buys: 0,
-        sells: 0,
-        failed: 0,
-        message: `同步失败：${e?.message ?? e}`,
-        stats: [],
-      }
-      setSyncReport(report)
-      return report
-    } finally {
-      autoSyncingRef.current = false
-      setAutoSyncing(false)
-    }
-  }, [strategy, livePortfolio, trades, autoSync, syncReport])
+    },
+    [strategy, livePortfolio, trades, autoSync, syncReport],
+  )
+
+  const syncFiveMin = useCallback(() => runSync(false), [runSync])
+  const syncFullToday = useCallback(() => runSync(true), [runSync])
 
   const setAutoOnOpen = useCallback((v: boolean) => {
     setAutoSync((s) => ({ ...s, autoOnOpen: v }))
+  }, [])
+
+  const setAutoRefresh = useCallback((v: boolean) => {
+    setAutoSync((s) => ({ ...s, autoRefresh: v }))
   }, [])
 
   const confirmEnable = useCallback(() => {
@@ -699,8 +819,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     storage.resetAll()
     setStrategyRaw(storage.loadStrategy())
     setTrades([])
-    setAutoSync({ autoOnOpen: false, codes: {} })
+    setAutoSync({ autoOnOpen: false, autoRefresh: true, codes: {} })
     setSyncReport(null)
+    setQuoteAt(0)
   }, [])
 
   const value: Store = {
@@ -738,8 +859,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     autoSync,
     autoSyncing,
     syncReport,
+    quoteAt,
+    refreshLiveQuotes,
     syncFiveMin,
+    syncFullToday,
     setAutoOnOpen,
+    setAutoRefresh,
     confirmEnable,
     setLiveStrategy,
     syncLiveBasePrice,

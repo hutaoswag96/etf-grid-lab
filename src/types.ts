@@ -212,6 +212,36 @@ export interface Trade {
   source?: TradeSource
 }
 
+/** 数据来源粒度：1m 精细回放 / 5m 兜底 / 实时快照 */
+export type BarGranularity = '1m' | '5m' | 'snapshot'
+
+/** 盘中实时快照（通道 A）：现价 / 当日高低 / 涨跌幅 */
+export interface LiveQuote {
+  price: number
+  high: number
+  low: number
+  changePct: number
+  /** 快照时间戳（ms） */
+  at: number
+}
+
+/** 单只标的实际数据覆盖范围（通道 B） */
+export interface BarCoverage {
+  mode: '1m' | '1m+5m' | '5m'
+  /** 最早一根柱子的时间戳（ms） */
+  fromTs?: number
+  /** 最近一根柱子的时间戳（ms） */
+  toTs?: number
+  oneMinCount: number
+  fiveMinCount: number
+  /** 按交易时段估算的应有分钟数（仅当日） */
+  expectedMinutes?: number
+  missingMinutes?: number
+  checkedAt?: string
+  source?: string
+  warning?: string
+}
+
 /** 5 分钟 K 线自动记账：单档持仓状态（已买入待卖出） */
 export interface AutoHeld {
   levelId: string
@@ -251,12 +281,18 @@ export interface AutoCodeState {
   /** 最近一次同步结果 */
   lastAdded?: number
   lastError?: string
+  /** 最近一次实时快照（通道 A） */
+  quote?: LiveQuote
+  /** 实际已覆盖的数据范围（通道 B） */
+  coverage?: BarCoverage
 }
 
-/** 5 分钟自动记账全局状态 */
+/** 1 分钟 K 线自动记账全局状态 */
 export interface AutoSyncState {
   /** 每次打开实盘页自动同步 */
   autoOnOpen: boolean
+  /** 交易时段内每 30 秒自动刷新实时快照（通道 A） */
+  autoRefresh?: boolean
   /** 策略启用时间（首次回放的起点） */
   enabledAt?: string
   codes: Record<string, AutoCodeState>

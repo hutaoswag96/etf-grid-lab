@@ -82,6 +82,9 @@ export interface QuoteData {
   price: number
   prevClose: number
   changePct?: number
+  /** 当日最高 / 最低（实时快照通道） */
+  high?: number
+  low?: number
   /** 交易时点（ISO），来自行情时间戳 */
   time?: string
 }
@@ -225,12 +228,17 @@ async function fetchTencentQuote(symbol: string): Promise<QuoteData | null> {
     if (!(price > 0)) return null
     let name = (f[1] || '').trim()
     if (name.includes('\uFFFD')) name = ''
+    const high = Number(f[33])
+    const low = Number(f[34])
     return {
       code: (f[2] || '').trim(),
       name,
       price: Number(price.toFixed(4)),
       prevClose: Number((prev > 0 ? prev : price).toFixed(4)),
       changePct: Number.isFinite(Number(f[32])) ? Number(f[32]) : undefined,
+      high: Number.isFinite(high) && high > 0 ? high : undefined,
+      low: Number.isFinite(low) && low > 0 ? low : undefined,
+      time: new Date().toISOString(),
     }
   } catch {
     return null
@@ -727,18 +735,34 @@ function parseTencentHint(raw: any): EtfSearchItem[] {
 export interface FiveMinBar {
   /** 东财口径时间字符串（如 2026-12-15 13:50） */
   time: string
-  /** 该 5 分钟 K 线的结束时间（毫秒时间戳，+08:00 解析） */
+  /** 该 K 线的结束时间（毫秒时间戳，+08:00 解析） */
   ts: number
   open: number
   high: number
   low: number
   close: number
   volume: number
+  /** 1m=精细回放；5m=缺口兜底；缺省按 5m 处理（老存档） */
+  granularity?: 1 | 5
 }
+
+const EM_UT = 'fa5fd1943c7b386f172d6893dbfba10b'
 
 /** 东财 5 分钟 K 线（klt=5, fqt=1 前复权） */
 const EM_KLINE_5M = (secid: string, lmt = 1000) =>
-  `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=5&fqt=1&end=20500101&lmt=${lmt}`
+  `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=5&fqt=1&end=20500101&lmt=${lmt}&ut=${EM_UT}`
+
+/** 东财 1 分钟 K 线（klt=1, fqt=1）：实测当日全部分钟柱，忽略 lmt */
+const EM_KLINE_1M = (secid: string) =>
+  `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=1&fqt=1&end=20500101&lmt=1000&ut=${EM_UT}`
+
+/** 东财分时接口（ndays=1 当日 / ndays=5 近 5 日，含 OHLC，1m K 线兜底） */
+const EM_TRENDS2 = (secid: string, ndays: number) =>
+  `https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=${ndays}&iscr=0&fqt=1&ut=${EM_UT}`
+
+/** 批量实时快照：f2=现价 f3=涨跌幅(×100) f15=高 f16=低 f18=昨收 */
+const EM_ULIST = (secids: string[]) =>
+  `https://push2.eastmoney.com/api/qt/ulist.np/get?secids=${secids.join(',')}&fields=f12,f13,f14,f2,f3,f15,f16,f18,f59&ut=${EM_UT}`
 
 /** 腾讯 5 分钟 K 线（兜底） */
 const TX_KLINE_5M = (symbol: string, lmt = 800) =>
@@ -772,6 +796,7 @@ function pickEmKline5(j: any): FiveMinBar[] {
       high: Math.max(high, open, close),
       low: Math.min(low > 0 ? low : open, open, close),
       volume,
+      granularity: 5,
     })
   }
   return out.sort((a, b) => a.ts - b.ts)
@@ -799,6 +824,7 @@ function pickTencentKline5(j: any, symbol: string): FiveMinBar[] {
       high: Math.max(high, open, close),
       low: Math.min(low > 0 ? low : open, open, close),
       volume,
+      granularity: 5,
     })
   }
   return out.sort((a, b) => a.ts - b.ts)
@@ -861,4 +887,285 @@ export async function fetchFiveMinBars(
   }
   if (txBars.length) return txBars
   throw new Error('5分钟K线获取失败（东财/腾讯/代理均不可用）')
+}
+
+/* ============================================================================
+ * 双层行情：通道 A 实时快照 + 通道 B 1 分钟 K 线精细回放
+ * ==========================================================================*/
+
+/** 北京时间当日 00:00 对应的毫秒时间戳 */
+export function beijingDayStart(now: number): number {
+  const cst = new Date(now + 8 * 3600 * 1000)
+  return Date.UTC(cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate()) - 8 * 3600 * 1000
+}
+
+/** 是否 A 股交易时段（北京时间周一至周五 09:30–11:30 / 13:00–15:00，不含法定节假日） */
+export function isTradingNow(now = Date.now()): boolean {
+  const cst = new Date(now + 8 * 3600 * 1000)
+  const dow = cst.getUTCDay()
+  if (dow === 0 || dow === 6) return false
+  const min = cst.getUTCHours() * 60 + cst.getUTCMinutes()
+  return (min >= 9 * 60 + 30 && min < 11 * 60 + 30) || (min >= 13 * 60 && min < 15 * 60)
+}
+
+/** 区间内应有的 1 分钟柱数（按交易时段估算，未扣法定节假日） */
+export function tradingMinutesBetween(from: number, to: number): number {
+  if (!(to > from)) return 0
+  const dayMs = 86400000
+  const first = beijingDayStart(from)
+  const last = beijingDayStart(to)
+  let total = 0
+  for (let d = first; d <= last && d <= beijingDayStart(Date.now() + 3 * dayMs); d += dayMs) {
+    const cst = new Date(d + 8 * 3600 * 1000)
+    const dow = cst.getUTCDay()
+    if (dow === 0 || dow === 6) continue
+    for (const [sh, sm, eh, em] of [
+      [9, 30, 11, 30],
+      [13, 0, 15, 0],
+    ]) {
+      const s = d + (sh * 60 + sm) * 60000
+      const e = d + (eh * 60 + em) * 60000
+      const lo = Math.max(from, s)
+      const hi = Math.min(to, e)
+      if (hi > lo) total += Math.floor((hi - lo) / 60000)
+    }
+  }
+  return total
+}
+
+/** 东财 1 分钟 K 线解析：time,open,close,high,low,volume,amount */
+function pickEmMinute(j: any, granularity: 1 | 5 = 1): FiveMinBar[] {
+  const rows: string[] = j?.data?.klines
+  if (!Array.isArray(rows)) return []
+  const out: FiveMinBar[] = []
+  for (const line of rows) {
+    const f = String(line).split(',')
+    if (f.length < 6) continue
+    const ts = parseCnTime(f[0])
+    const open = Number(f[1])
+    const close = Number(f[2])
+    const high = Number(f[3])
+    const low = Number(f[4])
+    if (!Number.isFinite(ts) || !(open > 0) || !(close > 0)) continue
+    out.push({
+      time: f[0],
+      ts,
+      open,
+      close,
+      high: Math.max(high, open, close),
+      low: Math.min(low > 0 ? low : open, open, close),
+      volume: Number(f[5]) || 0,
+      granularity,
+    })
+  }
+  return out.sort((a, b) => a.ts - b.ts)
+}
+
+/** trends2 分时解析：time,open,close,high,low,volume,amount,avg */
+function pickTrends2(j: any): FiveMinBar[] {
+  const data = j?.data
+  const rows: string[] = data?.trends
+  if (!Array.isArray(rows)) return []
+  const out: FiveMinBar[] = []
+  for (const line of rows) {
+    const f = String(line).split(',')
+    if (f.length < 6) continue
+    const ts = parseCnTime(f[0])
+    const open = Number(f[1])
+    const close = Number(f[2])
+    const high = Number(f[3])
+    const low = Number(f[4])
+    if (!Number.isFinite(ts) || !(open > 0) || !(close > 0)) continue
+    out.push({
+      time: f[0],
+      ts,
+      open,
+      close,
+      high: Math.max(high, open, close),
+      low: Math.min(low > 0 ? low : open, open, close),
+      volume: Number(f[5]) || 0,
+      granularity: 1,
+    })
+  }
+  return out.sort((a, b) => a.ts - b.ts)
+}
+
+/**
+ * 通道 B（1m）：klt=1 当日分钟柱 + trends2 近 5 日分钟柱。
+ * 两者都失败时返回空数组，交给调用方用 5m 兜底。
+ */
+export async function fetchOneMinBars(input: string, opts?: { now?: number }): Promise<FiveMinBar[]> {
+  const parsed = parseCode(input)
+  if (!parsed) throw new Error('请输入 6 位 ETF 代码')
+  const { secid } = parsed
+  const kltUrl = EM_KLINE_1M(secid)
+  const trendUrl = EM_TRENDS2(secid, 5)
+
+  const collected: FiveMinBar[][] = []
+  // 今日 klt=1（实测带 ut 才返回数据，且忽略 lmt，直接给当日全部分钟柱）
+  for (const load of [
+    () => fetchJson(kltUrl, 15000).then((j) => pickEmMinute(j, 1)),
+    () => jsonp(kltUrl, 'cb', 10000).then((j) => pickEmMinute(j, 1)),
+    () => viaProxy(kltUrl, (j) => pickEmMinute(j, 1)),
+  ]) {
+    try {
+      const bars = await load()
+      if (bars.length) {
+        collected.push(bars)
+        break
+      }
+    } catch {
+      /* 下一层 */
+    }
+  }
+  // 近 5 日 trends2（补 klt=1 拿不到的历史分钟；含 09:30 首根）
+  for (const load of [
+    () => fetchJson(trendUrl, 15000).then(pickTrends2),
+    () => jsonp(trendUrl, 'cb', 10000).then(pickTrends2),
+    () => viaProxy(trendUrl, pickTrends2),
+  ]) {
+    try {
+      const bars = await load()
+      if (bars.length) {
+        collected.push(bars)
+        break
+      }
+    } catch {
+      /* 下一层 */
+    }
+  }
+  if (!collected.length) return []
+  const map = new Map<number, FiveMinBar>()
+  // 先写 trends2（历史多），再用 klt=1 覆盖同一时间戳（当日更权威）
+  for (const bars of [...collected].reverse()) for (const b of bars) map.set(b.ts, b)
+  return [...map.values()].sort((a, b) => a.ts - b.ts)
+}
+
+export interface ReplayBars {
+  bars: FiveMinBar[]
+  coverage: import('../types').BarCoverage
+}
+
+/**
+ * 组装自动记账数据：1m 接管最近 5 天，更早的缺口用 5m 补齐。
+ * 同一时间戳以 1m 为准；1m 完全不可用时整段退回 5m。
+ */
+export async function fetchReplayBars(
+  input: string,
+  opts?: { sinceMs?: number; now?: number; fullToday?: boolean },
+): Promise<ReplayBars> {
+  const now = opts?.now ?? Date.now()
+  const sinceMs = Number.isFinite(opts?.sinceMs as number) ? (opts!.sinceMs as number) : undefined
+  const one = await fetchOneMinBars(input, { now })
+  const oneFirst = one.length ? one[0].ts : undefined
+
+  let five: FiveMinBar[] = []
+  let fiveError = ''
+  if (!one.length) {
+    try {
+      five = await fetchFiveMinBars(input, { sinceMs, now })
+    } catch (e: any) {
+      fiveError = e?.message ?? '5m 获取失败'
+    }
+  } else if (sinceMs && oneFirst && sinceMs < oneFirst) {
+    try {
+      // 只取 1m 覆盖不到的更早段落，避免同一时段双重记账
+      five = (await fetchFiveMinBars(input, { sinceMs, now })).filter((b) => b.ts < oneFirst)
+    } catch (e: any) {
+      fiveError = e?.message ?? '5m 补缺失败'
+    }
+  }
+
+  const map = new Map<number, FiveMinBar>()
+  for (const b of five) map.set(b.ts, b)
+  for (const b of one) map.set(b.ts, b)
+  const bars = [...map.values()].sort((a, b) => a.ts - b.ts)
+
+  const todayStart = beijingDayStart(now)
+  const todayOne = one.filter((b) => b.ts >= todayStart && b.ts <= now)
+  const expected = tradingMinutesBetween(todayStart, now)
+  // 容忍 2 根边界误差（首根 09:30 / 最新一分钟尚未落地）
+  const missing = Math.max(0, expected - todayOne.length - 2)
+  const mode = one.length ? (five.length ? '1m+5m' : '1m') : '5m'
+  let warning = ''
+  if (one.length && missing > 0) {
+    warning = `部分分钟数据缺失（预计 ${expected} 根，实得 ${todayOne.length} 根），已用 5m/实时价兜底，可点重试`
+  } else if (!one.length) {
+    warning = `1 分钟接口不可用${fiveError ? `（${fiveError}）` : ''}，本次已用 5m K 线兜底，可点重试`
+  }
+
+  return {
+    bars,
+    coverage: {
+      mode,
+      // 展示口径对齐本次回放起点，避免把多拉到的更早历史显示成「已同步范围」
+      fromTs: bars.length ? (sinceMs ? Math.max(bars[0].ts, sinceMs) : bars[0].ts) : undefined,
+      toTs: bars[bars.length - 1]?.ts,
+      oneMinCount: one.length,
+      fiveMinCount: five.length,
+      expectedMinutes: expected,
+      missingMinutes: missing,
+      checkedAt: new Date(now).toISOString(),
+      source: one.length ? 'eastmoney klt=1 / trends2' : 'eastmoney m5',
+      warning,
+    },
+  }
+}
+
+/* ------------------------------ 通道 A：实时快照 ------------------------------ */
+function pickUlistQuotes(j: any): Record<string, QuoteData> {
+  const rows: any[] = j?.data?.diff
+  if (!Array.isArray(rows)) throw new Error('无快照数据')
+  const out: Record<string, QuoteData> = {}
+  for (const d of rows) {
+    const code = String(d?.f12 ?? '')
+    if (!/^\d{6}$/.test(code)) continue
+    const dec = Number(d.f59)
+    const factor = Math.pow(10, Number.isFinite(dec) && dec > 0 ? dec : 3)
+    const price = Number(d.f2) / factor
+    if (!(price > 0)) continue
+    const high = Number(d.f15) / factor
+    const low = Number(d.f16) / factor
+    const prevClose = Number(d.f18) / factor
+    out[code] = {
+      code,
+      name: String(d.f14 ?? '').trim(),
+      price: Number(price.toFixed(4)),
+      prevClose: Number((prevClose > 0 ? prevClose : price).toFixed(4)),
+      changePct: Number.isFinite(Number(d.f3)) ? Number(d.f3) / 100 : undefined,
+      high: Number.isFinite(high) && high > 0 ? Number(high.toFixed(4)) : undefined,
+      low: Number.isFinite(low) && low > 0 ? Number(low.toFixed(4)) : undefined,
+      time: new Date().toISOString(),
+    }
+  }
+  return out
+}
+
+/** 批量拉已启用标的的最新现价 / 当日高低 / 涨跌幅（每 30 秒一次） */
+export async function fetchRealtimeQuotes(codes: string[]): Promise<Record<string, QuoteData>> {
+  const secids = codes
+    .map((c) => parseCode(c)?.secid)
+    .filter((x): x is string => Boolean(x))
+  if (!secids.length) return {}
+  const url = EM_ULIST(secids)
+  for (const load of [
+    () => fetchJson(url, 10000).then(pickUlistQuotes),
+    () => jsonp(url, 'cb', 8000).then(pickUlistQuotes),
+    () => viaProxy(url, pickUlistQuotes, 10000),
+  ]) {
+    try {
+      const out = await load()
+      if (Object.keys(out).length) return out
+    } catch {
+      /* 下一层 */
+    }
+  }
+  // 东财批量接口偶发空响应（浏览器 Origin 被拒 / 限流）：逐只走腾讯行情兜底，含当日高低
+  const fallback = await Promise.all(
+    codes.map(async (code) => {
+      const q = await fetchTencentQuote(symbolOf(code))
+      return q && q.price > 0 ? ([code, q] as const) : null
+    }),
+  )
+  return Object.fromEntries(fallback.filter((x): x is readonly [string, QuoteData] => Boolean(x)))
 }
