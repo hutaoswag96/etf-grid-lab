@@ -1541,7 +1541,7 @@ export default function LedgerPage() {
         <div className="px-3.5 pt-3 pb-2">
           <SectionHeader
             title="底仓高抛（待低吸回补）"
-            sub="先卖后买：小网/大网卖出时若该网没有未平买入（如向上高抛档），自动扣底仓并在此登记待回补；后续买回优先配对成完整波段，净赚同时显示在「自动配对结果」并计入底仓回笼现金"
+            sub="先卖后买：小网/大网卖出时若该网没有未平买入（如向上高抛档），自动扣底仓并在此登记待回补；买回按「最近一笔高抛先配对」（每卖一笔基准重置，回补价对应最新基准），净赚同时显示在「自动配对结果」并计入底仓回笼现金"
             icon={<ArrowUpRight size={14} />}
             right={
               <span className="text-[10.5px] muted num">

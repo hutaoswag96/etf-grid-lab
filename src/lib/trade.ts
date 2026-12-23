@@ -219,7 +219,12 @@ export function matchTrades(trades: Trade[], ctx?: LedgerContext): MatchResult {
       let remaining = shares
 
       // ① 先与「底仓高抛（待低吸回补）」配对，恢复底仓份数并结算波段净赚
-      for (const hs of getHigh(code)) {
+      //    后进先出（LIFO）：最近一笔高抛先回补 —— 每卖出一笔最新基准就重置为该卖价，
+      //    回落买回价是针对最近那笔高抛算出来的（其买回价最高、最先被触发）；更早的高抛要等更低买回价。
+      const pendingHigh = getHigh(code)
+        .filter((h) => h.remainingShares > 0)
+        .reverse()
+      for (const hs of pendingHigh) {
         if (remaining <= 0) break
         if (hs.remainingShares <= 0) continue
         const take = Math.min(remaining, hs.remainingShares)
