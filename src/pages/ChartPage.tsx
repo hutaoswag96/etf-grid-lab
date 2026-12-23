@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type * as echarts from 'echarts'
-import { AlertOctagon, AlertTriangle, CandlestickChart, ShieldCheck, TrendingDown, Waves } from 'lucide-react'
+import { AlertOctagon, AlertTriangle, CandlestickChart, ShieldCheck, Target, TrendingDown, Waves } from 'lucide-react'
 import { useStore } from '../store'
-import { Card, SectionHeader, Badge } from '../components/ui'
+import { ActionChip, Card, SectionHeader, Badge } from '../components/ui'
 import { Chart } from '../components/Chart'
 import { klineOf } from '../lib/demoData'
 import { fetchChartBars, type FiveMinBar } from '../lib/marketData'
@@ -27,11 +27,25 @@ const PERIODS: { value: Period; label: string }[] = [
 const CHART_H = 420
 const GRID_TOP = 30
 const GRID_BOTTOM = 52
-const GRID_RIGHT = 152
+const GRID_RIGHT = 172
 const LABEL_GAP = 16
-const LABEL_H = 14
-const LABEL_W = 62
+const LABEL_H = 15
+const LABEL_W = 86
 const NET_LABEL = { base: '底仓', small: '小网', large: '大网' } as const
+const num = (v: number) => v.toLocaleString('zh-CN')
+const distText = (p: number, last: number) => {
+  if (!(last > 0) || !(p > 0)) return undefined
+  const d = (p / last - 1) * 100
+  return `${d >= 0 ? '+' : '−'}${Math.abs(d).toFixed(1)}%`
+}
+
+/** 图表水平线上的一个触发价位：现价下方=买点，现价上方=卖点；可同时属于小网/大网 */
+interface ChartLevel {
+  p: number
+  small: boolean
+  large: boolean
+  side: 'buy' | 'sell'
+}
 
 interface PlotBar {
   time: string
@@ -215,20 +229,32 @@ export default function ChartPage() {
   const danger = riskSummary.risks.filter((r) => r.level === 'danger')
   const warn = riskSummary.risks.filter((r) => r.level === 'warn')
 
-  const gridLinesSmall = useMemo(
-    () =>
-      showSmall && active
-        ? active.smallGrids.filter((g) => g.shares > 0).map((g) => g.buyPrice)
-        : [],
-    [active, showSmall],
-  )
-  const gridLinesLarge = useMemo(
-    () =>
-      showLarge && active
-        ? active.largeGrids.filter((g) => g.shares > 0).map((g) => g.buyPrice)
-        : [],
-    [active, showLarge],
-  )
+  /* ---------------- 买卖触发价位（现价下方=买点，现价上方=卖点） ---------------- */
+  const levels = useMemo<ChartLevel[]>(() => {
+    if (!active) return []
+    const map = new Map<string, { p: number; small: boolean; large: boolean }>()
+    const add = (p: number, net: 'small' | 'large') => {
+      if (!(p > 0)) return
+      const k = p.toFixed(3)
+      const cur = map.get(k) ?? { p: Number(k), small: false, large: false }
+      cur[net] = true
+      map.set(k, cur)
+    }
+    const addNet = (net: 'small' | 'large') => {
+      const down = (net === 'small' ? active.smallGrids : active.largeGrids).filter((g) => g.shares > 0)
+      const up = (net === 'small' ? active.smallUpGrids : active.largeUpGrids).filter((g) => g.shares > 0)
+      for (const g of down) {
+        add(g.buyPrice, net) // 低吸买入触发价
+        add(g.sellPrice, net) // 低吸后的止盈卖出触发价
+      }
+      for (const g of up) add(g.sellPrice, net) // 高抛卖出触发价（回落后在上一条线买回）
+    }
+    if (showSmall) addNet('small')
+    if (showLarge) addNet('large')
+    return [...map.values()]
+      .map((l) => ({ ...l, side: (l.p <= last - 0.0005 ? 'buy' : 'sell') as 'buy' | 'sell' }))
+      .sort((a, b) => b.p - a.p)
+  }, [active, showSmall, showLarge, last])
 
   /* ---------------- 真实买卖点 → 对应时间点 + 真实成交价 ---------------- */
   const myTrades = useMemo(() => (meta ? matched.ledgerTrades.filter((t) => t.code === meta.code) : []), [meta, matched.ledgerTrades])
@@ -315,33 +341,38 @@ export default function ChartPage() {
   const yRange = useMemo(() => {
     const lows = plotBars.map((b) => b.low)
     const highs = plotBars.map((b) => b.high)
-    const prices = [
-      ...gridLinesSmall,
-      ...gridLinesLarge,
-      last,
-      ...(feed.prevClose ? [feed.prevClose] : []),
-      ...visiblePoints.map((p) => p.value[1]),
-    ]
-    const yMin = Math.min(...lows, ...prices)
-    const yMax = Math.max(...highs, ...prices)
-    const pad = Math.max((yMax - yMin) * 0.008, 0.0005)
+    const barPrices = [...lows, ...highs, last, ...(feed.prevClose ? [feed.prevClose] : [])].filter((v) => v > 0)
+    const barLo = barPrices.length ? Math.min(...barPrices) : last
+    const barHi = barPrices.length ? Math.max(...barPrices) : last
+    // 只把「看得见」的附近买卖档位纳入 Y 轴，避免把 25% 以上的高抛档全塞进来把 K 线压成一条线
+    const span = Math.max(barHi - barLo, last * 0.004)
+    const winLo = barLo - span * 0.4
+    const winHi = barHi + span * 0.4
+    const near = levels.filter((l) => l.p >= winLo && l.p <= winHi).map((l) => l.p)
+    const prices = [...near, ...barPrices, ...visiblePoints.map((p) => p.value[1])]
+    const yMin = Math.min(...prices)
+    const yMax = Math.max(...prices)
+    const pad = Math.max((yMax - yMin) * 0.015, 0.0005)
     return {
       lo: Number((yMin - pad).toFixed(3)),
       hi: Number((yMax + pad).toFixed(3)),
     }
-  }, [plotBars, gridLinesSmall, gridLinesLarge, last, feed.prevClose, visiblePoints])
+  }, [plotBars, levels, last, feed.prevClose, visiblePoints])
+
+  /* 绘图区内可见的档位（Y 轴范围之内） */
+  const levelsInView = useMemo(
+    () => levels.filter((l) => l.p >= yRange.lo && l.p <= yRange.hi),
+    [levels, yRange],
+  )
 
   /* ---------------- 右侧网格标签：默认常显现价上下各 3 档，其余悬浮高亮 ---------------- */
-  const { labels, hiddenPrices, visiblePrices } = useMemo(() => {
-    const raw = [
-      ...gridLinesSmall.map((p) => ({ p, tag: '小', color: pal.small })),
-      ...gridLinesLarge.map((p) => ({ p, tag: '大', color: pal.large })),
-    ]
-    const above = raw.filter((l) => l.p >= last).sort((a, b) => a.p - b.p).slice(0, 3)
-    const below = raw.filter((l) => l.p < last).sort((a, b) => b.p - a.p).slice(0, 3)
-    const defaults = [...above, ...below].sort((a, b) => b.p - a.p)
-    const defaultSet = new Set(defaults.map((d) => `${d.tag}-${d.p}`))
-    const others = raw.filter((l) => !defaultSet.has(`${l.tag}-${l.p}`))
+  const { labels, hiddenLevels, visibleLevels } = useMemo(() => {
+    const raw = levelsInView
+    const above = raw.filter((l) => l.p > last).sort((a, b) => a.p - b.p).slice(0, 3)
+    const belowEq = raw.filter((l) => l.p <= last).sort((a, b) => b.p - a.p).slice(0, 3)
+    const defaults = [...above, ...belowEq].sort((a, b) => b.p - a.p)
+    const defaultSet = new Set(defaults.map((d) => d.p.toFixed(3)))
+    const others = raw.filter((l) => !defaultSet.has(l.p.toFixed(3)))
     const extra =
       hoveredLevel !== null && others.length
         ? [others.reduce((a, b) => (Math.abs(b.p - hoveredLevel) < Math.abs(a.p - hoveredLevel) ? b : a))]
@@ -349,6 +380,7 @@ export default function ChartPage() {
     const shown = [...defaults, ...extra]
       .map((l) => ({
         ...l,
+        color: l.small && l.large ? pal.muted : l.small ? pal.small : pal.large,
         rawY: GRID_TOP + ((yRange.hi - l.p) / Math.max(1e-9, yRange.hi - yRange.lo)) * (CHART_H - GRID_TOP - GRID_BOTTOM),
         highlighted: extra.includes(l),
       }))
@@ -372,10 +404,10 @@ export default function ChartPage() {
         y: ys[i],
         shifted: Math.abs(ys[i] - l.rawY) > 0.5,
       })),
-      hiddenPrices: others.map((l) => l.p),
-      visiblePrices: shown.map((l) => l.p),
+      hiddenLevels: others,
+      visibleLevels: shown,
     }
-  }, [gridLinesSmall, gridLinesLarge, last, hoveredLevel, yRange, pal])
+  }, [levelsInView, last, hoveredLevel, yRange, pal])
 
   const axisLabels = useMemo(
     () =>
@@ -390,12 +422,17 @@ export default function ChartPage() {
   )
 
   const chartData = useMemo(() => {
-    const mkLine = (data: number[], opacity: number) =>
-      data.map((p) => {
-        const color = gridLinesSmall.includes(p) ? pal.small : pal.large
+    const mkLine = (arr: ChartLevel[], opacity: number) =>
+      arr.map((l) => {
+        const color = l.small && l.large ? pal.muted : l.small ? pal.small : pal.large
         return {
-          yAxis: p,
-          lineStyle: { color, type: 'dashed' as const, width: 1, opacity },
+          yAxis: l.p,
+          lineStyle: {
+            color,
+            type: (l.side === 'buy' ? 'dashed' : 'dotted') as 'dashed' | 'dotted',
+            width: l.side === 'buy' ? 1.1 : 1,
+            opacity,
+          },
           label: { show: false },
         }
       })
@@ -437,8 +474,8 @@ export default function ChartPage() {
                     },
                   ]
                 : []),
-              ...mkLine(visiblePrices, 0.85),
-              ...mkLine(hiddenPrices, 0.28),
+              ...mkLine(visibleLevels, 0.88),
+              ...mkLine(hiddenLevels, 0.3),
             ],
             emphasis: { disabled: true },
           },
@@ -456,7 +493,7 @@ export default function ChartPage() {
           markLine: {
             silent: true,
             symbol: 'none',
-            data: [...mkLine(visiblePrices, 0.85), ...mkLine(hiddenPrices, 0.28)],
+            data: [...mkLine(visibleLevels, 0.88), ...mkLine(hiddenLevels, 0.3)],
             emphasis: { disabled: true },
           },
         }
@@ -567,7 +604,7 @@ export default function ChartPage() {
       ],
     }
     return option
-  }, [plotBars, axisLabels, pal, gridLinesSmall, gridLinesLarge, visiblePoints, visiblePrices, hiddenPrices, meta, period, feed.prevClose, yRange])
+  }, [plotBars, axisLabels, pal, levels, visibleLevels, hiddenLevels, visiblePoints, meta, period, feed.prevClose, yRange])
 
   const onChartMove = (e: React.MouseEvent<HTMLDivElement>) => {
     const chart = chartRef.current
@@ -580,14 +617,11 @@ export default function ChartPage() {
       return
     }
     if (!Number.isFinite(price)) return
-    const others = [...gridLinesSmall, ...gridLinesLarge].filter(
-      (p) =>
-        !labels.some((l) => l.p === p && !l.highlighted),
-    )
-    const nearest = others.length
-      ? others.reduce((a, b) => (Math.abs(b - price) < Math.abs(a - price) ? b : a))
+    const others = levelsInView.filter((l) => !labels.some((x) => x.p === l.p && !x.highlighted))
+    const nearestPx = others.length
+      ? others.reduce((a, b) => (Math.abs(b.p - price) < Math.abs(a.p - price) ? b : a)).p
       : null
-    const next = nearest !== null && Math.abs(nearest - price) < (yRange.hi - yRange.lo) * 0.025 ? nearest : null
+    const next = nearestPx !== null && Math.abs(nearestPx - price) < (yRange.hi - yRange.lo) * 0.025 ? nearestPx : null
     if (next !== hoveredRef.current) {
       hoveredRef.current = next
       setHoveredLevel(next)
@@ -679,7 +713,7 @@ export default function ChartPage() {
           ))}
         </div>
         <div className="text-[10.5px] muted">
-          B 蓝 / S 橙 = 真实成交价买卖点（悬浮看明细）· 虚线为小网（蓝）/ 大网（橙）触发价，默认常显现价上下各 3 档
+          <b style={{ color: 'var(--buy)' }}>买</b> 虚线（现价下方，跌到这里买）· <b style={{ color: 'var(--sell)' }}>卖</b> 点线（现价上方，涨到这里卖）· 蓝=小网 橙=大网 · 常显现价上下各 3 档
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -698,6 +732,50 @@ export default function ChartPage() {
           </button>
         </div>
       </div>
+
+      {/* ===== 一眼看清：现在在哪里买、在哪里卖 ===== */}
+      <Card pad={false}>
+        <div className="px-3.5 py-2.5 flex flex-wrap items-center gap-x-5 gap-y-2">
+          <div className="text-[11.5px] font-semibold flex items-center gap-1.5 shrink-0">
+            <Target size={13} style={{ color: 'var(--base)' }} /> 现在挂单看这里
+            <span className="text-[10px] muted font-normal num">现价 {last.toFixed(3)}</span>
+          </div>
+          {(
+            [
+              { net: 'small' as const, label: '小网', color: 'var(--small)', buy: active.smallNextBuy, sell: active.smallNextSell, shares: active.smallShares },
+              { net: 'large' as const, label: '大网', color: 'var(--large)', buy: active.largeNextBuy, sell: active.largeNextSell, shares: active.largeShares },
+            ]
+          ).map((n) => {
+            const buyHit = last > 0 && last <= n.buy + 0.0005
+            const sellHit = last > 0 && last >= n.sell - 0.0005 && last <= n.sell + 0.0005
+            return (
+              <div key={n.net} className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-[11.5px] font-semibold" style={{ color: n.color }}>
+                  {n.label}
+                </span>
+                <ActionChip
+                  side="buy"
+                  price={n.buy}
+                  sub={buyHit ? '已到买点' : `等跌 ${distText(n.buy, last) ?? ''}`}
+                />
+                <span className="muted text-[11px]">→</span>
+                <ActionChip
+                  side="sell"
+                  price={n.sell}
+                  sub={
+                    sellHit
+                      ? '卖点已到'
+                      : last > n.sell
+                        ? '现价已在其上方'
+                        : `等涨 ${distText(n.sell, last) ?? ''}`
+                  }
+                />
+                <span className="text-[10px] muted num">每笔 {num(n.shares)} 份</span>
+              </div>
+            )
+          })}
+        </div>
+      </Card>
 
       {/* ===== 主图 ===== */}
       <Card pad={false}>
@@ -760,7 +838,7 @@ export default function ChartPage() {
           {/* 右侧网格价格标签：默认仅常显现价上下各 3 档，避让时加细短引导线指回原虚线 */}
           <div className="absolute inset-0 pointer-events-none overflow-hidden">
             {labels.map((l, i) => (
-              <div key={`${l.tag}-${l.p}-${i}`}>
+              <div key={`${l.p}-${i}`}>
                 {l.shifted && (
                   <>
                     <div
@@ -792,8 +870,8 @@ export default function ChartPage() {
                     top: l.y - LABEL_H / 2,
                     width: LABEL_W,
                     height: LABEL_H,
+                    gap: 3,
                     fontSize: 9,
-                    lineHeight: `${LABEL_H}px`,
                     fontWeight: 600,
                     color: l.color,
                     background: pal.card,
@@ -802,9 +880,27 @@ export default function ChartPage() {
                     boxShadow: l.highlighted ? `0 0 0 2px ${l.color}22` : undefined,
                     whiteSpace: 'nowrap',
                   }}
-                  title={`${l.tag}网触发价 ${l.p.toFixed(3)}${l.shifted ? '（与相邻档位接近，标签已上下避让）' : ''}`}
+                  title={`${l.small && l.large ? '小网+大网' : l.small ? '小网' : '大网'} ${
+                    l.side === 'buy' ? '买入触发价（跌到这里买）' : '卖出触发价（涨到这里卖）'
+                  } ${l.p.toFixed(3)}${l.shifted ? '（与相邻档位接近，标签已上下避让）' : ''}`}
                 >
-                  {l.tag} {l.p.toFixed(3)}
+                  <span style={{ color: l.small && l.large ? 'var(--muted)' : l.color }}>
+                    {l.small && l.large ? '小大' : l.small ? '小' : '大'}
+                  </span>
+                  <span
+                    style={{
+                      background: l.side === 'buy' ? 'var(--buy)' : 'var(--sell)',
+                      color: '#fff',
+                      borderRadius: 2,
+                      fontSize: 8.5,
+                      lineHeight: '11px',
+                      padding: '0 2px',
+                      fontWeight: 700,
+                    }}
+                  >
+                    {l.side === 'buy' ? '买' : '卖'}
+                  </span>
+                  <span style={{ color: l.color }}>{l.p.toFixed(3)}</span>
                 </div>
               </div>
             ))}
@@ -815,20 +911,20 @@ export default function ChartPage() {
       {/* ===== 档位临近视角 ===== */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
         <Card>
-          <SectionHeader title="小网档位（等比）" sub={`现价 ${last.toFixed(3)} · 蓝色虚线为买入触发价`} icon={<Waves size={14} />} />
-          <Ladder
-            levels={active.smallGrids.filter((g) => g.shares > 0)}
-            last={last}
-            color="var(--small)"
+          <SectionHeader
+            title="小网档位（等比）"
+            sub={`现价 ${last.toFixed(3)} · 每行是一对：① 跌到「买」价买入 → ② 涨到「卖」价卖出`}
+            icon={<Waves size={14} />}
           />
+          <Ladder levels={active.smallGrids.filter((g) => g.shares > 0)} last={last} color="var(--small)" />
         </Card>
         <Card>
-          <SectionHeader title="大网档位（等差）" sub={`现价 ${last.toFixed(3)} · 橙色虚线为买入触发价`} icon={<TrendingDown size={14} />} />
-          <Ladder
-            levels={active.largeGrids.filter((g) => g.shares > 0)}
-            last={last}
-            color="var(--large)"
+          <SectionHeader
+            title="大网档位（等差）"
+            sub={`现价 ${last.toFixed(3)} · 每行是一对：① 跌到「买」价买入 → ② 涨到「卖」价卖出`}
+            icon={<TrendingDown size={14} />}
           />
+          <Ladder levels={active.largeGrids.filter((g) => g.shares > 0)} last={last} color="var(--large)" />
         </Card>
       </div>
     </div>
@@ -847,39 +943,58 @@ function Ladder({
   if (!levels.length) return <div className="text-[11px] muted">无档位</div>
   return (
     <div className="space-y-1">
+      <div className="flex items-center gap-1.5 px-2 pb-0.5 text-[9.5px] muted">
+        <span className="w-4">档</span>
+        <span style={{ color: 'var(--buy)' }}>① 买入价（挂买单）</span>
+        <span className="opacity-0">→</span>
+        <span style={{ color: 'var(--sell)' }}>② 卖出价（挂卖单）</span>
+        <span className="ml-auto">单格净利 · 每笔</span>
+      </div>
       {levels.map((l) => {
-        const hit = last <= l.buyPrice
-        const near = !hit && last <= l.sellPrice
+        const eps = 0.0005
+        const atSell = Math.abs(last - l.sellPrice) <= eps
+        const aboveSell = last > l.sellPrice + eps
+        const atBuy = !atSell && !aboveSell && last <= l.buyPrice + eps
         return (
           <div
             key={l.index}
-            className="flex items-center gap-2 px-2 py-1 rounded-[5px]"
+            className="flex items-center gap-1.5 px-2 py-1 rounded-[5px]"
             style={{
-              background: hit ? `${color}14` : 'transparent',
-              border: `1px solid ${hit ? `${color}55` : 'transparent'}`,
+              background: atBuy ? 'var(--buy-bg)' : 'transparent',
+              border: `1px solid ${atBuy ? 'var(--buy)' : 'transparent'}`,
             }}
           >
-            <span className="text-[10px] num w-5" style={{ color }}>
+            <span className="text-[10px] num w-4 shrink-0" style={{ color }}>
               {l.index}
             </span>
-            <span className="text-[11.5px] num font-semibold w-[54px]">{l.buyPrice.toFixed(3)}</span>
-            <span className="text-[10px] muted">→</span>
-            <span className="text-[11px] num muted w-[54px]">{l.sellPrice.toFixed(3)}</span>
-            <span className="text-[10.5px] num muted ml-auto">{Math.round(l.shares / 100)} 手</span>
-            <span className="text-[10.5px] num muted w-[70px] text-right">¥{l.buyAmount.toFixed(0)}</span>
-            <span className="text-[10.5px] num w-[58px] text-right" style={{ color: 'var(--up)' }}>
-              +{l.netProfit.toFixed(0)}
+            <ActionChip side="buy" price={l.buyPrice} size="sm" sub={distText(l.buyPrice, last)} />
+            <span className="text-[10px] muted shrink-0">→</span>
+            <ActionChip side="sell" price={l.sellPrice} size="sm" sub={distText(l.sellPrice, last)} />
+            <span className="text-[10.5px] num ml-auto whitespace-nowrap" style={{ color: 'var(--up)' }}>
+              +¥{l.netProfit.toFixed(0)}
             </span>
-            {hit ? (
-              <Badge color={color} bg={`${color}22`}>
-                已触发
+            <span className="text-[10px] num muted whitespace-nowrap">
+              {Math.round(l.shares / 100)}手·¥{l.buyAmount.toFixed(0)}
+            </span>
+            {atSell ? (
+              <Badge color="var(--sell)" bg="var(--sell-bg)">
+                卖点已到
               </Badge>
-            ) : near ? (
-              <Badge color="var(--warn)" bg="var(--large-bg)">
-                临界
+            ) : atBuy ? (
+              <Badge color="var(--buy)" bg="var(--buy-bg)">
+                买点已到
               </Badge>
+            ) : aboveSell ? (
+              <span
+                className="w-[50px] text-right text-[9.5px] muted whitespace-nowrap"
+                title="现价已高于该档卖价，等回落到买价再挂买单"
+              >
+                已在卖价上方
+              </span>
             ) : (
-              <span className="w-[42px] text-right text-[10px] muted">待触发</span>
+              <Badge color="var(--warn)" bg="var(--large-bg)">
+                格内等卖
+              </Badge>
             )}
           </div>
         )

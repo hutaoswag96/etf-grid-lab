@@ -14,7 +14,7 @@ import {
 } from 'lucide-react'
 import { useStore } from '../store'
 import type { GridLevel } from '../types'
-import { Card, SectionHeader, Segmented, useToast, Badge } from '../components/ui'
+import { ActionChip, Card, SectionHeader, Segmented, useToast, Badge } from '../components/ui'
 import { money, pct, round2, roundTick, calcFee } from '../lib/fee'
 import { OrderTicketCard, buildTicket } from '../components/OrderTicket'
 import { openPositionShares } from '../lib/trade'
@@ -31,12 +31,17 @@ function downloadCsv(filename: string, rows: string[][]) {
 }
 
 const num = (v: number) => v.toLocaleString('zh-CN')
+const distText = (p: number, last: number) => {
+  if (!(last > 0) || !(p > 0)) return undefined
+  const d = (p / last - 1) * 100
+  return `${d >= 0 ? '+' : '−'}${Math.abs(d).toFixed(1)}%`
+}
 
 export default function OrdersPage() {
   const { strategy, livePortfolio: portfolio, matched, ui, updatePlan, pool, addTrade } = useStore()
   const toast = useToast()
   const [net, setNet] = useState<'small' | 'large'>('small')
-  const [showTable, setShowTable] = useState(false)
+  const [showTable, setShowTable] = useState(true)
 
   const active = portfolio.etfs.find((e) => e.code === ui.activeCode) || portfolio.etfs[0]
   const plan = strategy.plans.find((p) => p.code === active?.code)
@@ -233,20 +238,74 @@ export default function OrdersPage() {
         </div>
       </div>
 
+      {/* ===== 一眼看懂：现在在哪买、在哪卖 ===== */}
+      <Card>
+        <div className="px-3.5 py-2.5">
+          <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
+            <div className="section-title flex items-center gap-2">
+              <Target size={14} style={{ color: 'var(--base)' }} />
+              一眼看清买卖点：{active.code} {meta.shortName}
+              <span className="text-[10.5px] muted font-normal num">现价 {curPrice.toFixed(3)}</span>
+            </div>
+            <span className="text-[10.5px] muted">
+              <b style={{ color: 'var(--buy)' }}>买</b> = 挂买单等跌到 · <b style={{ color: 'var(--sell)' }}>卖</b> = 挂卖单等涨到
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {(
+              [
+                { key: 'small' as const, label: '小网（等比）', color: 'var(--small)', bg: 'var(--small-bg)', buy: active.smallNextBuy, sell: active.smallNextSell, shares: active.smallShares, range: `${smallLower.toFixed(3)} ~ ${smallUpper.toFixed(3)}` },
+                { key: 'large' as const, label: '大网（等差）', color: 'var(--large)', bg: 'var(--large-bg)', buy: active.largeNextBuy, sell: active.largeNextSell, shares: active.largeShares, range: `${largeLower.toFixed(3)} ~ ${largeUpper.toFixed(3)}` },
+              ]
+            ).map((n) => {
+              const buyHit = curPrice > 0 && curPrice <= n.buy + 0.0005
+              const sellHit = curPrice > 0 && Math.abs(curPrice - n.sell) <= 0.0005
+              return (
+                <div
+                  key={n.key}
+                  className="rounded-[8px] px-2.5 py-2"
+                  style={{ background: n.bg, border: `1px solid ${n.color}55` }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11.5px] font-semibold" style={{ color: n.color }}>
+                      {n.label}
+                    </span>
+                    <span className="text-[10px] muted num">
+                      每笔 {num(n.shares)} 份 · 区间 {n.range}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                    <ActionChip
+                      side="buy"
+                      price={n.buy}
+                      sub={buyHit ? '买点已到' : `等跌 ${distText(n.buy, curPrice) ?? ''}`}
+                    />
+                    <span className="muted text-[11px]">→</span>
+                    <ActionChip
+                      side="sell"
+                      price={n.sell}
+                      sub={
+                        sellHit
+                          ? '卖点已到'
+                          : curPrice > n.sell
+                            ? '现价已在其上方'
+                            : `等涨 ${distText(n.sell, curPrice) ?? ''}`
+                      }
+                    />
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      </Card>
+
       {/* 汇总条 */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5">
         {[
           { l: '小网最新基准 / 大网最新基准', v: `${smallBase.toFixed(3)} / ${largeBase.toFixed(3)}（初始 ${active.initialBasePrice.toFixed(3)}）`, c: 'var(--text)' },
-          {
-            l: '小网区间',
-            v: `${smallLower.toFixed(3)} ~ ${smallUpper.toFixed(3)}`,
-            c: 'var(--small)',
-          },
-          {
-            l: '大网区间',
-            v: `${largeLower.toFixed(3)} ~ ${largeUpper.toFixed(3)}`,
-            c: 'var(--large)',
-          },
+          { l: '小网区间', v: `${smallLower.toFixed(3)} ~ ${smallUpper.toFixed(3)}`, c: 'var(--small)' },
+          { l: '大网区间', v: `${largeLower.toFixed(3)} ~ ${largeUpper.toFixed(3)}`, c: 'var(--large)' },
           { l: '满铺占用（两网）', v: `¥${money(bothUsed, 0)}`, c: 'var(--text)' },
           { l: '每笔固定份数', v: `小 ${num(active.smallShares)} / 大 ${num(active.largeShares)}`, c: 'var(--base)' },
         ].map((x) => (
@@ -412,8 +471,8 @@ export default function OrdersPage() {
                   <tr>
                     <th>方向</th>
                     <th>#</th>
-                    <th>买入触发价</th>
-                    <th>卖出触发价</th>
+                    <th style={{ color: 'var(--buy)' }}>① 买入价（挂买单）</th>
+                    <th style={{ color: 'var(--sell)' }}>② 卖出价（挂卖单）</th>
                     <th>委托份数</th>
                     <th>预计金额</th>
                     <th>手续费(买+卖)</th>
@@ -435,8 +494,12 @@ export default function OrdersPage() {
                           {g.index}
                         </span>
                       </td>
-                      <td className="num">{g.buyPrice.toFixed(3)}</td>
-                      <td className="num font-semibold">{g.sellPrice.toFixed(3)}</td>
+                      <td className="num" style={{ color: 'var(--buy)' }}>
+                        {g.buyPrice.toFixed(3)}
+                      </td>
+                      <td className="num" style={{ color: 'var(--sell)', fontWeight: 700 }}>
+                        {g.sellPrice.toFixed(3)}
+                      </td>
                       <td className="num">{num(g.shares)}</td>
                       <td className="num">¥{money(g.buyAmount, 0)}</td>
                       <td className="num muted">{(g.buyFee + g.sellFee).toFixed(2)}</td>
@@ -444,8 +507,11 @@ export default function OrdersPage() {
                         +{g.netProfit.toFixed(2)}
                       </td>
                       <td className="num">{pct(g.netReturn, 2)}</td>
-                      <td>
-                        <Badge color="var(--muted)">待触发</Badge>
+                      <td className="text-[10px] num leading-tight">
+                        <span style={{ color: 'var(--sell)' }}>涨到 {g.sellPrice.toFixed(3)} 卖</span>
+                        <br />
+                        <span className="muted">回落到 </span>
+                        <span style={{ color: 'var(--buy)' }}>{g.buyPrice.toFixed(3)} 买回</span>
                       </td>
                     </tr>
                   ))}
@@ -469,8 +535,12 @@ export default function OrdersPage() {
                             {g.index}
                           </span>
                         </td>
-                        <td className="num font-semibold">{g.buyPrice.toFixed(3)}</td>
-                        <td className="num">{g.sellPrice.toFixed(3)}</td>
+                        <td className="num font-bold" style={{ color: 'var(--buy)' }}>
+                          {g.buyPrice.toFixed(3)}
+                        </td>
+                        <td className="num font-semibold" style={{ color: 'var(--sell)' }}>
+                          {g.sellPrice.toFixed(3)}
+                        </td>
                         <td className="num">{num(g.shares)}</td>
                         <td className="num">¥{money(g.buyAmount, 0)}</td>
                         <td className="num muted">{(g.buyFee + g.sellFee).toFixed(2)}</td>
@@ -479,17 +549,19 @@ export default function OrdersPage() {
                           {g.netProfit.toFixed(2)}
                         </td>
                         <td className="num">{pct(g.netReturn, 2)}</td>
-                        <td>
+                        <td className="text-[10px] num leading-tight">
                           {st === 'bought' ? (
-                            <Badge color="var(--base)" bg="var(--base-bg)">
-                              已买入待卖出
-                            </Badge>
+                            <>
+                              <span style={{ color: 'var(--sell)', fontWeight: 600 }}>已买入 → 涨到 {g.sellPrice.toFixed(3)} 卖</span>
+                            </>
                           ) : st === 'nofund' ? (
                             <Badge color="var(--warn)" bg="var(--large-bg)">
                               资金不足
                             </Badge>
                           ) : (
-                            <Badge color="var(--muted)">待触发</Badge>
+                            <span className="muted">
+                              等跌到 <b style={{ color: 'var(--buy)' }}>{g.buyPrice.toFixed(3)}</b> 买
+                            </span>
                           )}
                         </td>
                       </tr>

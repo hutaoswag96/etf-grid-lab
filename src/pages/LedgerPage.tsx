@@ -27,7 +27,7 @@ import {
 } from 'lucide-react'
 import { useStore } from '../store'
 import type { EtfPlan, LedgerTrade, LiveStrategy, NetKind, Side, Trade, TradeNet } from '../types'
-import { Card, SectionHeader, Segmented, Select, NumberField, Modal, Toggle, useToast, Badge } from '../components/ui'
+import { ActionChip, Card, SectionHeader, Segmented, Select, NumberField, Modal, Toggle, useToast, Badge } from '../components/ui'
 import { ETF_MAP } from '../lib/demoData'
 import { calcFee, money, pct, round2, roundTick } from '../lib/fee'
 import { isTradingNow } from '../lib/marketData'
@@ -69,6 +69,28 @@ const round2h = (v: number) => Math.round(v * 100) / 100
 const round3h = (v: number) => roundTick(v)
 
 /** 微调弹窗草稿预览：由草稿最新基准推导下一次买入 / 该格止盈卖出触发价（与引擎同公式） */
+/** 下次买卖价：红「买」→ 绿「卖」一对，一眼看清在哪里买、在哪里卖 */
+function NextPair({ buy, sell, last }: { buy: number; sell: number; last?: number }) {
+  const hasLast = last !== undefined && last > 0
+  return (
+    <span className="inline-flex items-center gap-1 align-middle flex-wrap">
+      <ActionChip
+        side="buy"
+        price={buy}
+        size="sm"
+        sub={hasLast && last <= buy + 0.0005 ? '买点已到' : undefined}
+      />
+      <span className="muted text-[10px]">→</span>
+      <ActionChip
+        side="sell"
+        price={sell}
+        size="sm"
+        sub={hasLast && Math.abs(last - sell) <= 0.0005 ? '卖点已到' : undefined}
+      />
+    </span>
+  )
+}
+
 function previewNext(
   base: number,
   net: 'small' | 'large',
@@ -579,21 +601,23 @@ export default function LedgerPage() {
                       style={{ color: 'var(--text)' }}
                     >
                       <span style={{ color: 'var(--muted)' }}>初始基准 {comp.initialBasePrice.toFixed(3)}</span>
-                      <span>
+                      <span className="inline-flex items-center gap-1.5 flex-wrap">
                         小网最新基准{' '}
                         <b style={{ color: 'var(--small)' }}>{comp.smallLatestBasePrice.toFixed(3)}</b>
-                        <span className="muted"> → 下次买 </span>
-                        <b style={{ color: 'var(--small)' }}>{comp.smallNextBuy.toFixed(3)}</b>
-                        <span className="muted"> / 下次卖 </span>
-                        <b style={{ color: 'var(--small)' }}>{comp.smallNextSell.toFixed(3)}</b>
+                        <NextPair
+                          buy={comp.smallNextBuy}
+                          sell={comp.smallNextSell}
+                          last={comp.meta.refPrice}
+                        />
                       </span>
-                      <span>
+                      <span className="inline-flex items-center gap-1.5 flex-wrap">
                         大网最新基准{' '}
                         <b style={{ color: 'var(--large)' }}>{comp.largeLatestBasePrice.toFixed(3)}</b>
-                        <span className="muted"> → 下次买 </span>
-                        <b style={{ color: 'var(--large)' }}>{comp.largeNextBuy.toFixed(3)}</b>
-                        <span className="muted"> / 下次卖 </span>
-                        <b style={{ color: 'var(--large)' }}>{comp.largeNextSell.toFixed(3)}</b>
+                        <NextPair
+                          buy={comp.largeNextBuy}
+                          sell={comp.largeNextSell}
+                          last={comp.meta.refPrice}
+                        />
                       </span>
                       <span className="muted">
                         底仓 {num(comp.baseShares)}份 · 小网 {pct(comp.smallStep, 2)}×{comp.smallCount} · 大网{' '}
@@ -659,19 +683,13 @@ export default function LedgerPage() {
                             <div style={{ color: 'var(--muted)' }}>
                               初始基准 {comp.initialBasePrice.toFixed(3)}（固定参考 · 永不变）
                             </div>
-                            <div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               小网最新基准 <b style={{ color: 'var(--small)' }}>{comp.smallLatestBasePrice.toFixed(3)}</b>
-                              <span className="muted"> → 下次买 </span>
-                              <b style={{ color: 'var(--small)' }}>{comp.smallNextBuy.toFixed(3)}</b>
-                              <span className="muted"> / 下次卖 </span>
-                              <b style={{ color: 'var(--small)' }}>{comp.smallNextSell.toFixed(3)}</b>
+                              <NextPair buy={comp.smallNextBuy} sell={comp.smallNextSell} last={comp.meta.refPrice} />
                             </div>
-                            <div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               大网最新基准 <b style={{ color: 'var(--large)' }}>{comp.largeLatestBasePrice.toFixed(3)}</b>
-                              <span className="muted"> → 下次买 </span>
-                              <b style={{ color: 'var(--large)' }}>{comp.largeNextBuy.toFixed(3)}</b>
-                              <span className="muted"> / 下次卖 </span>
-                              <b style={{ color: 'var(--large)' }}>{comp.largeNextSell.toFixed(3)}</b>
+                              <NextPair buy={comp.largeNextBuy} sell={comp.largeNextSell} last={comp.meta.refPrice} />
                             </div>
                           </div>
                           <div className="text-[10.5px] muted mt-1.5 leading-relaxed num">
@@ -716,8 +734,8 @@ export default function LedgerPage() {
                             区间 {smRange.low.toFixed(3)} ~ {smRange.high.toFixed(3)}
                             {comp.turnComp > 0 ? '（补偿后）' : ''}
                             <br />
-                            下次买 <b style={{ color: 'var(--small)' }}>{comp.smallNextBuy.toFixed(3)}</b> / 下次卖{' '}
-                            <b style={{ color: 'var(--small)' }}>{comp.smallNextSell.toFixed(3)}</b>
+                            下次买卖{' '}
+                            <NextPair buy={comp.smallNextBuy} sell={comp.smallNextSell} last={comp.meta.refPrice} />
                           </div>
                         </div>
 
@@ -735,8 +753,8 @@ export default function LedgerPage() {
                             区间 {lgRange.low.toFixed(3)} ~ {lgRange.high.toFixed(3)}
                             {comp.turnComp > 0 ? '（补偿后）' : ''}
                             <br />
-                            下次买 <b style={{ color: 'var(--large)' }}>{comp.largeNextBuy.toFixed(3)}</b> / 下次卖{' '}
-                            <b style={{ color: 'var(--large)' }}>{comp.largeNextSell.toFixed(3)}</b>
+                            下次买卖{' '}
+                            <NextPair buy={comp.largeNextBuy} sell={comp.largeNextSell} last={comp.meta.refPrice} />
                           </div>
                         </div>
                       </div>
@@ -2049,12 +2067,9 @@ export default function LedgerPage() {
                 小网最新基准价
               </div>
               <NumberField value={liveDraft.smallLatestBasePrice} step={0.001} onChange={setDraftSmallBase} />
-              <div className="text-[10.5px] mt-1 num leading-relaxed">
+              <div className="text-[10.5px] mt-1 num leading-relaxed flex items-center gap-1.5 flex-wrap">
                 小网最新基准 <b style={{ color: 'var(--small)' }}>{liveDraft.smallLatestBasePrice.toFixed(3)}</b>
-                <span className="muted"> → 下次买 </span>
-                <b style={{ color: 'var(--small)' }}>{draftSmallNext.buy.toFixed(3)}</b>
-                <span className="muted"> / 下次卖 </span>
-                <b style={{ color: 'var(--small)' }}>{draftSmallNext.sell.toFixed(3)}</b>
+                <NextPair buy={draftSmallNext.buy} sell={draftSmallNext.sell} />
               </div>
               <div className="text-[10px] muted mt-0.5 num">
                 当前 {editComp?.smallLatestBasePrice.toFixed(3) ?? '—'} · 初始 {editComp?.initialBasePrice.toFixed(3) ?? '—'}
@@ -2065,12 +2080,9 @@ export default function LedgerPage() {
                 大网最新基准价
               </div>
               <NumberField value={liveDraft.largeLatestBasePrice} step={0.001} onChange={setDraftLargeBase} />
-              <div className="text-[10.5px] mt-1 num leading-relaxed">
+              <div className="text-[10.5px] mt-1 num leading-relaxed flex items-center gap-1.5 flex-wrap">
                 大网最新基准 <b style={{ color: 'var(--large)' }}>{liveDraft.largeLatestBasePrice.toFixed(3)}</b>
-                <span className="muted"> → 下次买 </span>
-                <b style={{ color: 'var(--large)' }}>{draftLargeNext.buy.toFixed(3)}</b>
-                <span className="muted"> / 下次卖 </span>
-                <b style={{ color: 'var(--large)' }}>{draftLargeNext.sell.toFixed(3)}</b>
+                <NextPair buy={draftLargeNext.buy} sell={draftLargeNext.sell} />
               </div>
               <div className="text-[10px] muted mt-0.5 num">
                 当前 {editComp?.largeLatestBasePrice.toFixed(3) ?? '—'} · 初始 {editComp?.initialBasePrice.toFixed(3) ?? '—'}

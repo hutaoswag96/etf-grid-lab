@@ -268,6 +268,69 @@ export function Badge({
   )
 }
 
+/**
+ * 买卖动作标签：红底白字「买」/ 绿底白字「卖」+ 价格，一眼分清在哪里买、在哪里卖。
+ * 颜色用固定语义变量 --buy / --sell，不随「红涨绿跌 / 绿涨红跌」方案翻转。
+ */
+export function ActionChip({
+  side,
+  price,
+  net,
+  sub,
+  size = 'md',
+}: {
+  side: 'buy' | 'sell'
+  price: number
+  /** 可选：小网 / 大网 归属，仅作灰色小字提示 */
+  net?: 'small' | 'large'
+  /** 可选：附加小字，如「距现价 −3.0%」「已到买点」 */
+  sub?: string
+  size?: 'sm' | 'md' | 'lg'
+}) {
+  const color = side === 'buy' ? 'var(--buy)' : 'var(--sell)'
+  const bg = side === 'buy' ? 'var(--buy-bg)' : 'var(--sell-bg)'
+  const label = side === 'buy' ? '买' : '卖'
+  const fs = size === 'lg' ? 14 : size === 'sm' ? 10.5 : 12
+  const tagFs = size === 'lg' ? 11 : size === 'sm' ? 9 : 10
+  return (
+    <span
+      className="inline-flex items-center gap-1 rounded-[5px] num font-semibold whitespace-nowrap"
+      style={{
+        background: bg,
+        color,
+        border: `1px solid ${color}55`,
+        padding: size === 'lg' ? '2px 7px 2px 3px' : size === 'sm' ? '0px 5px 0px 2px' : '1px 6px 1px 3px',
+      }}
+    >
+      <span
+        className="inline-flex items-center justify-center rounded-[3px] font-bold"
+        style={{
+          background: color,
+          color: '#fff',
+          fontSize: tagFs,
+          minWidth: tagFs + 5,
+          height: tagFs + 5,
+          padding: '0 2px',
+          lineHeight: 1,
+        }}
+      >
+        {label}
+      </span>
+      <span style={{ fontSize: fs, lineHeight: 1.25 }}>{price.toFixed(3)}</span>
+      {net && (
+        <span className="font-normal" style={{ fontSize: tagFs - 0.5, color: net === 'small' ? 'var(--small)' : 'var(--large)' }}>
+          {net === 'small' ? '小网' : '大网'}
+        </span>
+      )}
+      {sub && (
+        <span className="font-normal" style={{ fontSize: tagFs, opacity: 0.85 }}>
+          {sub}
+        </span>
+      )}
+    </span>
+  )
+}
+
 /* ------------------------------ Modal ------------------------------ */
 export function Modal({
   open,

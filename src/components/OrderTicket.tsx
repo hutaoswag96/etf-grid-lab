@@ -1,6 +1,14 @@
 import { Copy } from 'lucide-react'
 import type { EtfComputation, GridLevel } from '../types'
 import { money, pct, roundTick } from '../lib/fee'
+import { ActionChip } from './ui'
+
+const num = (v: number) => v.toLocaleString('zh-CN')
+const distText = (p: number, last: number) => {
+  if (!(last > 0) || !(p > 0)) return undefined
+  const d = (p / last - 1) * 100
+  return `${d >= 0 ? '+' : '−'}${Math.abs(d).toFixed(1)}%`
+}
 
 /* ============================================================================
  * 券商条件单「6 个填空项」卡片
@@ -100,6 +108,11 @@ export function OrderTicketCard({
   const color = t.isSmall ? 'var(--small)' : 'var(--large)'
   const bg = t.isSmall ? 'var(--small-bg)' : 'var(--large-bg)'
   const price = t.isSmall ? comp.smallLatestBasePrice : comp.largeLatestBasePrice
+  const curPx = comp.meta.refPrice
+  const nextBuy = t.isSmall ? comp.smallNextBuy : comp.largeNextBuy
+  const nextSell = t.isSmall ? comp.smallNextSell : comp.largeNextSell
+  const downRows = t.down.filter((g) => g.shares > 0)
+  const upRows = t.up.filter((g) => g.shares > 0)
 
   return (
     <div
@@ -129,6 +142,33 @@ export function OrderTicketCard({
         </button>
       </div>
 
+      {/* 一眼看清：这一刻该在哪买、在哪卖 */}
+      <div
+        className="mb-2 rounded-[7px] px-2 py-1.5 flex items-center gap-x-1.5 gap-y-1 flex-wrap"
+        style={{ background: 'var(--bg)', border: `1px solid ${color}55` }}
+      >
+        <span className="text-[10.5px] muted shrink-0">现在这一对</span>
+        <ActionChip
+          side="buy"
+          price={nextBuy}
+          size="sm"
+          sub={curPx > 0 && curPx <= nextBuy + 0.0005 ? '买点已到' : `等跌 ${distText(nextBuy, curPx) ?? ''}`}
+        />
+        <span className="muted text-[11px]">→</span>
+        <ActionChip
+          side="sell"
+          price={nextSell}
+          size="sm"
+          sub={
+            curPx > 0 && Math.abs(curPx - nextSell) <= 0.0005
+              ? '卖点已到'
+              : curPx > nextSell
+                ? '现价已在其上方'
+                : `等涨 ${distText(nextSell, curPx) ?? ''}`
+          }
+        />
+      </div>
+
       <Field
         k={t.isSmall ? '① 小网最新基准价（实盘起始）' : '① 大网最新基准价（实盘起始）'}
         v={`${price.toFixed(3)} 元`}
@@ -152,6 +192,63 @@ export function OrderTicketCard({
         v={`${t.maxHold.toLocaleString('zh-CN')} 份`}
         hint={`底仓 ${comp.baseShares.toLocaleString('zh-CN')} + 本网 ${t.down.length} 格满铺`}
       />
+
+      {/* 逐格买卖价：每行一对，照这个在券商 App 填 */}
+      {(downRows.length > 0 || upRows.length > 0) && (
+        <div className="mt-2 rounded-[7px] overflow-hidden" style={{ border: '1px solid var(--border)' }}>
+          <div
+            className="px-2 py-1 flex items-center justify-between text-[10px] font-semibold"
+            style={{ background: 'var(--bg)', color: 'var(--text)' }}
+          >
+            <span>逐格买卖价（低吸档：跌到「买」→ 涨到「卖」）</span>
+            <span className="num font-normal muted">现价 {curPx.toFixed(3)}</span>
+          </div>
+          <div className="max-h-[196px] overflow-auto">
+            {downRows.map((g) => (
+              <div
+                key={g.id}
+                className="flex items-center gap-1.5 px-2 py-[3px]"
+                style={{ borderTop: '1px solid var(--border)' }}
+              >
+                <span className="num w-4 shrink-0 text-[10px]" style={{ color }}>
+                  {g.index}
+                </span>
+                <ActionChip side="buy" price={g.buyPrice} size="sm" />
+                <span className="muted text-[10px]">→</span>
+                <ActionChip side="sell" price={g.sellPrice} size="sm" />
+                <span className="ml-auto num text-[10px] muted whitespace-nowrap">
+                  {num(g.shares)} 份 · +¥{g.netProfit.toFixed(0)}
+                </span>
+              </div>
+            ))}
+            {upRows.length > 0 && (
+              <div
+                className="px-2 py-1 text-[9.5px] font-semibold"
+                style={{ background: 'var(--bg)', color: 'var(--muted)', borderTop: '1px solid var(--border)' }}
+              >
+                高抛档（用底仓先卖后买回：涨到「卖」→ 回落到「买」）
+              </div>
+            )}
+            {upRows.map((g) => (
+              <div
+                key={g.id}
+                className="flex items-center gap-1.5 px-2 py-[3px]"
+                style={{ borderTop: '1px solid var(--border)' }}
+              >
+                <span className="num w-4 shrink-0 text-[10px]" style={{ color }}>
+                  抛{-g.index}
+                </span>
+                <ActionChip side="sell" price={g.sellPrice} size="sm" />
+                <span className="muted text-[10px]">→</span>
+                <ActionChip side="buy" price={g.buyPrice} size="sm" />
+                <span className="ml-auto num text-[10px] muted whitespace-nowrap">
+                  {num(g.shares)} 份 · +¥{g.netProfit.toFixed(0)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="mt-2 text-[9.5px] muted leading-relaxed">
         建议开启「回落拐点 / 反弹确认」再触发；两张单互不干扰，先挂大网再挂小网。预算 ¥{money(t.isSmall ? comp.smallBudget : comp.largeBudget, 0)}
