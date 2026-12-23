@@ -7,7 +7,7 @@ import type {
   Strategy,
 } from '../types'
 import { ETF_MAP, corrOf } from './demoData'
-import { clamp, computeBasePct, defaultGridParams, floorLot, round2, round4 } from './fee'
+import { clamp, computeBasePct, defaultGridParams, floorLot, round2, round4, roundTick } from './fee'
 import { effectiveGrid, computeSmartGrid, featuresOf } from './smartGrid'
 import {
   applyTurnComp,
@@ -31,20 +31,26 @@ export function makePlan(code: string, riskMode: RiskMode, weightPct = 0, enable
   const fallback = defaultGridParams(riskMode)
   // 建档时就把该标的的智能推荐值写进去（之后仍随行情刷新自动重算）
   const smart = meta ? computeSmartGrid(featuresOf(meta), meta.percentile, riskMode) : null
+  // 初始基准价在建档这一刻锁定（3 位小数）；小网/大网各有独立当前基准，初始值相同
+  const initBase = meta && meta.refPrice > 0 ? roundTick(meta.refPrice) : undefined
   return {
     code,
     weightPct,
     basePct,
     riskMode,
     small: smart ? { ...smart.small } : { ...fallback.small },
-    large: smart ? { ...smart.large } : { ...fallback.large },    smallShare: 0.375,
+    large: smart ? { ...smart.large } : { ...fallback.large },
+    smallShare: 0.375,
     maxPoolShare: 0.5,
     basePctAuto: true,
     smallAuto: true,
     largeAuto: true,
     enabled,
-    // 基准价在标的创建/启用这一刻即冻结（之后只由「微调」保存或录底仓勾选同步改写）
-    startPrice: meta && meta.refPrice > 0 ? Number(meta.refPrice.toFixed(4)) : undefined,
+    startPrice: initBase,
+    initialBasePrice: initBase,
+    smallBasePrice: initBase,
+    largeBasePrice: initBase,
+    autoResetBase: true,
   }
 }
 
@@ -73,15 +79,29 @@ export function computeEtfPlan(
   // 实盘微调（plan.live）优先级最高，且不改写历史成交，只影响之后的触发线
   const live = applyLive ? plan.live : undefined
   const grid = effectiveGrid(plan, meta, riskMode)
-  // 实盘基准价永久冻结：只认 live.basePrice（用户微调/录底仓同步）→ 启用时锁定的 startPrice；
-  // 绝不回退到会随 30 秒实时快照/1m 同步变化的 meta.refPrice（现价只用于算市值、浮盈、破网距离）
-  const liveBase = live?.basePrice && live.basePrice > 0 ? live.basePrice : undefined
-  const startAnchor = plan.startPrice && plan.startPrice > 0 ? plan.startPrice : undefined
-  const frozenBase = applyLive ? (liveBase ?? startAnchor) : undefined
-  const basePrice = frozenBase ?? meta.refPrice
-  const basePriceAdjusted =
-    applyLive && liveBase != null && Math.abs(liveBase - (startAnchor ?? meta.refPrice)) > 1e-9
-  const basePriceLocked = applyLive && frozenBase !== undefined
+  // 双基准：initialBasePrice 建档锁定永不变；smallBasePrice / largeBasePrice 各自独立维护。
+  // 实盘视图只认 plan 里的锚点（成交重置/手动微调写入），兼容旧存档的 live.basePrice → startPrice；
+  // 绝不回退到会随 30 秒快照 / 1m 同步变化的 meta.refPrice（现价只用于市值、浮盈、破网距离）
+  const legacyBase = live?.basePrice && live.basePrice > 0 ? live.basePrice : undefined
+  const legacyStart = plan.startPrice && plan.startPrice > 0 ? plan.startPrice : undefined
+  const initialAnchor =
+    plan.initialBasePrice && plan.initialBasePrice > 0 ? plan.initialBasePrice : (legacyStart ?? legacyBase)
+  const smallAnchor =
+    plan.smallBasePrice && plan.smallBasePrice > 0
+      ? plan.smallBasePrice
+      : (legacyBase ?? legacyStart ?? initialAnchor)
+  const largeAnchor =
+    plan.largeBasePrice && plan.largeBasePrice > 0
+      ? plan.largeBasePrice
+      : (legacyBase ?? legacyStart ?? initialAnchor)
+  const initialBasePrice = roundTick(initialAnchor ?? meta.refPrice)
+  const smallBasePrice = applyLive ? roundTick(smallAnchor ?? meta.refPrice) : roundTick(meta.refPrice)
+  const largeBasePrice = applyLive ? roundTick(largeAnchor ?? meta.refPrice) : roundTick(meta.refPrice)
+  const basePrice = smallBasePrice
+  const smallBaseAdjusted = applyLive && Math.abs(smallBasePrice - initialBasePrice) > 1e-9
+  const largeBaseAdjusted = applyLive && Math.abs(largeBasePrice - initialBasePrice) > 1e-9
+  const basePriceAdjusted = smallBaseAdjusted || largeBaseAdjusted
+  const basePriceLocked = applyLive && (smallAnchor !== undefined || largeAnchor !== undefined)
 
   const smallSpec = {
     ...grid.small,
@@ -90,7 +110,7 @@ export function computeEtfPlan(
   }
   const largeStepLive =
     live?.largeDiff != null && live.largeDiff > 0
-      ? live.largeDiff / basePrice
+      ? live.largeDiff / largeBasePrice
       : live?.largeStep != null
         ? live.largeStep
         : grid.large.step
@@ -104,7 +124,7 @@ export function computeEtfPlan(
 
   const smallGridsRaw = buildGrids(
     meta.code,
-    basePrice,
+    smallBasePrice,
     'small',
     smallSpec,
     smallBudget,
@@ -113,7 +133,7 @@ export function computeEtfPlan(
   )
   const largeGridsRaw = buildGrids(
     meta.code,
-    basePrice,
+    largeBasePrice,
     'large',
     largeSpec,
     largeBudget,
@@ -124,7 +144,8 @@ export function computeEtfPlan(
   const largeGrids = applyTurnComp(largeGridsRaw, turnComp, fee)
 
   /* 底仓份数 / 每笔固定份数 / 最小保留 / 最大持仓 —— 券商条件单要的 4 个数字 */
-  const baseShares = floorLot(baseAmount / basePrice)
+  // 底仓目标只按「初始建仓参考价」折算，小网/大网成交重置基准不会让底仓目标漂移
+  const baseShares = floorLot(baseAmount / (applyLive ? initialBasePrice : meta.refPrice))
   // 最少保留底仓的一半，防止牛市里向上卖出档把底仓卖光
   const minKeepShares = floorLot(baseShares * 0.5)
   const smallShares = smallGrids[0]?.shares ?? 0
@@ -140,7 +161,7 @@ export function computeEtfPlan(
   const smallUpGrids = applyTurnComp(
     buildUpGrids(
       meta.code,
-      basePrice,
+      smallBasePrice,
       'small',
       smallSpec.step,
       upCountFor('small', smallSpec, smallShares),
@@ -153,7 +174,7 @@ export function computeEtfPlan(
   const largeUpGrids = applyTurnComp(
     buildUpGrids(
       meta.code,
-      basePrice,
+      largeBasePrice,
       'large',
       largeSpec.step,
       upCountFor('large', largeSpec, largeShares),
@@ -168,8 +189,8 @@ export function computeEtfPlan(
   const largeCapitalUsed = capitalUsed(largeGrids)
   const idleCash = round2(cashAmount - smallCapitalUsed - largeCapitalUsed)
 
-  const smallDepth = maxDrawdownDepth(basePrice, smallGrids)
-  const largeDepth = maxDrawdownDepth(basePrice, largeGrids)
+  const smallDepth = maxDrawdownDepth(smallBasePrice, smallGrids)
+  const largeDepth = maxDrawdownDepth(largeBasePrice, largeGrids)
   // 大小网叠加后的理论最大抗跌深度（以最深的大网档位为准）
   const deepest = Math.max(smallDepth, largeDepth)
 
@@ -186,8 +207,13 @@ export function computeEtfPlan(
     smallCount: smallGrids.length,
     largeStep: largeSpec.step,
     largeCount: largeGrids.length,
-    basePrice: round4(basePrice),
+    basePrice: roundTick(basePrice),
+    smallBasePrice,
+    largeBasePrice,
+    initialBasePrice,
     basePriceAdjusted,
+    smallBaseAdjusted,
+    largeBaseAdjusted,
     basePriceLocked,
     turnComp,
     smallGrids,

@@ -138,8 +138,16 @@ export interface EtfPlan {
   maxPoolShare: number
   /** 是否启用 */
   enabled: boolean
-  /** 策略启用时锁定的参考价（网格起始基准价的初始锚点） */
+  /** 策略启用/建档时锁定的参考价（旧字段，兼容存档；与 initialBasePrice 同义） */
   startPrice?: number
+  /** 初始建仓参考价：建档/启用时锁定，永不改动 */
+  initialBasePrice?: number
+  /** 小网当前基准价（成交后自动重置为成交价，或手动微调） */
+  smallBasePrice?: number
+  /** 大网当前基准价（成交后自动重置为成交价，或手动微调） */
+  largeBasePrice?: number
+  /** 成交后自动把对应网的基准价更新为本次成交价（默认 true，与券商「成交即重置基准」一致） */
+  autoResetBase?: boolean
   /** 实盘运行中的微调覆盖（不改历史流水；为空/缺省时按智能推荐） */
   live?: LiveStrategy
   /** 实盘微调历史记录（最新追加，最多保留 40 条） */
@@ -214,6 +222,8 @@ export interface Trade {
   note?: string
   /** 来源标记（老存档无此字段按 manual 处理） */
   source?: TradeSource
+  /** 触发该笔的网格归属（自动记账高抛卖出 net='base'，但触发网仍为 small/large，用于成交后重置对应网基准） */
+  gridNet?: 'small' | 'large'
 }
 
 /** 单笔流水在联动账本中的解析结果 */
@@ -318,6 +328,8 @@ export interface AutoHeld {
   /** 触发的买入流水 id（用户删除该流水后会被自动剔除） */
   tradeId: string
   buyPrice: number
+  /** 买入时确定的卖出触发价（成交后基准重置、档位重新编号时仍按它止盈） */
+  sellPrice?: number
   shares: number
   /** 买入占用（金额 + 手续费） */
   buyCost: number
@@ -332,6 +344,8 @@ export interface AutoUpHeld {
   tradeId: string
   /** 实际卖出价（用户改单后以流水为准） */
   sellPrice: number
+  /** 卖出时确定的回落买回价（成交后基准重置时仍按它买回） */
+  buyPrice?: number
   /** 实际卖出份数（用户改单后以流水为准） */
   shares: number
   /** 卖出发生的 5m K 线时间戳（ms） */
@@ -438,10 +452,19 @@ export interface EtfComputation {
   /** 生效的小网步长 / 格数 */
   smallStep: number
   smallCount: number
-  /** 实盘生效的网格起始基准价（live.basePrice → 启用时冻结的 startPrice；现价只用于市值/浮盈/破网） */
+  /** 兼容字段：= smallBasePrice（旧逻辑只认单一基准的调用方） */
   basePrice: number
-  /** 基准价是否已按实盘微调（区别于启用时锁定值） */
+  /** 初始建仓参考价（永不改动） */
+  initialBasePrice: number
+  /** 小网当前基准价（小网触发价/小网水平虚线由它派生） */
+  smallBasePrice: number
+  /** 大网当前基准价（大网触发价/大网水平虚线由它派生） */
+  largeBasePrice: number
+  /** 是否偏离初始基准（小网/大网任一被成交重置或手动微调） */
   basePriceAdjusted: boolean
+  /** 小网 / 大网基准是否已相对初始值发生变化 */
+  smallBaseAdjusted: boolean
+  largeBaseAdjusted: boolean
   /** 实盘基准价是否已冻结锁定（不随实时快照/1m K 线同步变动） */
   basePriceLocked: boolean
   /** 生效的拐点补偿比例（0 表示未开启；开启后各档触发线已按补偿后价格生成） */

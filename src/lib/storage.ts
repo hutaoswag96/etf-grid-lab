@@ -45,15 +45,35 @@ export const storage = {
       if (parsed.allocMode === 'balanced') {
         parsed.plans = allocatePlans(parsed.plans, 'balanced')
       }
-      // 基准价冻结迁移：旧存档里已启用但缺 startPrice 的标的，用当前参考价一次性冻结；
-      // 之后实时快照/1m 同步只改 meta.refPrice，不再影响 basePrice（如曾被旧版覆盖，可在「微调」一键对齐底仓成交均价）
+      // 双基准迁移（兼容旧存档）：
+      // 初始基准 initialBasePrice = 旧 startPrice → 旧 live.basePrice → 当前参考价（一次性冻结，永不改动）
+      // 小网/大网当前基准默认都继承旧单一基准（后续各自独立：成交重置 / 手动微调）
       parsed.plans = parsed.plans.map((p) => {
-        if (!p.enabled) return p
-        if (p.live?.basePrice && p.live.basePrice > 0) return p
-        if (p.startPrice && p.startPrice > 0) return p
-        const px = ETF_MAP[p.code]?.refPrice
-        if (!(px && px > 0)) return p
-        return { ...p, startPrice: Number(px.toFixed(4)) }
+        const legacyStart = p.startPrice && p.startPrice > 0 ? p.startPrice : undefined
+        const legacyBase = p.live?.basePrice && p.live.basePrice > 0 ? p.live.basePrice : undefined
+        const refPx = ETF_MAP[p.code]?.refPrice
+        const px = refPx && refPx > 0 ? Number(refPx.toFixed(3)) : undefined
+        const initial =
+          p.initialBasePrice && p.initialBasePrice > 0
+            ? p.initialBasePrice
+            : (legacyStart ?? legacyBase ?? (p.enabled ? px : undefined))
+        const initialBasePrice = initial && initial > 0 ? Number(initial.toFixed(3)) : undefined
+        const small =
+          p.smallBasePrice && p.smallBasePrice > 0
+            ? p.smallBasePrice
+            : (legacyBase ?? legacyStart ?? initialBasePrice)
+        const large =
+          p.largeBasePrice && p.largeBasePrice > 0
+            ? p.largeBasePrice
+            : (legacyBase ?? legacyStart ?? initialBasePrice)
+        return {
+          ...p,
+          startPrice: legacyStart ?? initialBasePrice,
+          initialBasePrice,
+          smallBasePrice: small && small > 0 ? Number(small.toFixed(3)) : undefined,
+          largeBasePrice: large && large > 0 ? Number(large.toFixed(3)) : undefined,
+          autoResetBase: p.autoResetBase !== false,
+        }
       })
       return parsed
     } catch {

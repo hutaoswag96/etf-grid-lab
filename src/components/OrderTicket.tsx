@@ -1,6 +1,6 @@
 import { Copy } from 'lucide-react'
 import type { EtfComputation, GridLevel } from '../types'
-import { money, pct } from '../lib/fee'
+import { money, pct, roundTick } from '../lib/fee'
 
 /* ============================================================================
  * 券商条件单「6 个填空项」卡片
@@ -28,8 +28,8 @@ export interface TicketData {
 export function buildTicket(comp: EtfComputation, net: 'small' | 'large'): TicketData {
   const isSmall = net === 'small'
   const meta = comp.meta
-  // 条件单基准价取实盘生效的网格起始价（未微调时 = 启用时价 / 当前参考价）
-  const price = comp.basePrice
+  // 条件单基准价取各自网当前基准（小网用 smallBasePrice / 大网用 largeBasePrice）
+  const price = isSmall ? comp.smallBasePrice : comp.largeBasePrice
   const down = isSmall ? comp.smallGrids : comp.largeGrids
   const up = isSmall ? comp.smallUpGrids : comp.largeUpGrids
   const step = isSmall ? comp.smallStep : comp.largeStep
@@ -42,16 +42,16 @@ export function buildTicket(comp: EtfComputation, net: 'small' | 'large'): Ticke
   const ups = up.filter((g) => g.shares > 0)
   const fromGrids = ups.length ? Math.max(...ups.map((g) => g.sellPrice)) : 0
   // 区间上限至少预留 +25%，底仓不多时也不至于只铺到现价
-  const upper = Math.max(Number((price * 1.25).toFixed(3)), fromGrids)
+  const upper = Math.max(roundTick(price * 1.25), fromGrids)
 
-  const stepAbs = Number((price * step).toFixed(3))
+  const stepAbs = roundTick(price * step)
   const stepText = isSmall
     ? `跌 ${pct(step, 1)} 买 / 涨 ${pct(step, 1)} 卖`
     : `跌 ${stepAbs.toFixed(3)} 元 买 / 涨 ${stepAbs.toFixed(3)} 元 卖`
 
   const text = [
     `【${meta.code} ${meta.shortName} · ${isSmall ? '小网（等比）' : '大网（等差）'} 条件单】`,
-    `基准价（实盘起始）：${price.toFixed(3)}`,
+    `${isSmall ? '小网基准价' : '大网基准价'}（实盘起始）：${price.toFixed(3)}`,
     `价格区间：${lower.toFixed(3)} ~ ${upper.toFixed(3)}`,
     `触发步长：${stepText}`,
     `每笔委托数量：${shares.toLocaleString('zh-CN')} 份（固定）`,
@@ -99,7 +99,7 @@ export function OrderTicketCard({
   const t = buildTicket(comp, net)
   const color = t.isSmall ? 'var(--small)' : 'var(--large)'
   const bg = t.isSmall ? 'var(--small-bg)' : 'var(--large-bg)'
-  const price = comp.basePrice
+  const price = t.isSmall ? comp.smallBasePrice : comp.largeBasePrice
 
   return (
     <div
@@ -129,7 +129,11 @@ export function OrderTicketCard({
         </button>
       </div>
 
-      <Field k="① 基准价（实盘起始）" v={`${price.toFixed(3)} 元`} hint="App 里填「触发基准价」（实盘策略基准价）" />
+      <Field
+        k={t.isSmall ? '① 小网基准价（实盘起始）' : '① 大网基准价（实盘起始）'}
+        v={`${price.toFixed(3)} 元`}
+        hint="App 里填「触发基准价」（各自网当前基准价）"
+      />
       <Field
         k="② 价格区间"
         v={`${t.lower.toFixed(3)} ~ ${t.upper.toFixed(3)}`}

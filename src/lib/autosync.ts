@@ -183,6 +183,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
       held[lid] = {
         ...h,
         buyPrice: old.price,
+        sellPrice: h.sellPrice,
         shares: old.shares,
         buyCost: round2(old.price * old.shares + old.fee),
       }
@@ -203,6 +204,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
       upHeld[lid] = {
         ...p,
         sellPrice: old.price,
+        buyPrice: p.buyPrice,
         shares: old.shares,
       }
     }
@@ -219,9 +221,9 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
       side: 'buy' | 'sell',
       bar: FiveMinBar,
       shares: number,
-      opts?: { net?: Trade['net']; note?: string },
+      opts?: { net?: Trade['net']; note?: string; price?: number },
     ): Trade | null => {
-      const price = side === 'buy' ? lv.buyPrice : lv.sellPrice
+      const price = opts?.price ?? (side === 'buy' ? lv.buyPrice : lv.sellPrice)
       const amount = round2(price * shares)
       const fee = calcFee(amount, strategy.fee)
       const isUp = lv.dir === 'up'
@@ -244,6 +246,8 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
         time: new Date(bar.ts).toISOString(),
         note,
         source: 'auto',
+        // 记录触发网（高抛卖出 net='base' 但触发网仍为 small/large），用于成交后重置对应网基准
+        gridNet: lv.net,
       }
       allIds.add(id)
       outTrades.push(trade)
@@ -255,10 +259,12 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
       const EPS = 1e-9
       type Ev = { kind: 'held'; lv: GridLevel; price: number } | { kind: 'up'; lv: GridLevel; price: number }
       const evs: Ev[] = []
-      for (const [lid] of Object.entries(held)) {
+      for (const [lid, h] of Object.entries(held)) {
         const lv = levelMap.get(lid)
         if (!lv) continue // 策略参数已变，保留原状态不动
-        if (lv.sellPrice <= to + EPS) evs.push({ kind: 'held', lv, price: lv.sellPrice })
+        // 成交后基准重置会重排档位价格，已持仓批次仍按买入时登记的止盈价卖出
+        const tp = h.sellPrice ?? lv.sellPrice
+        if (tp <= to + EPS) evs.push({ kind: 'held', lv, price: tp })
       }
       for (const lv of upLevels) {
         if (upHeld[lv.id]) continue // 已高抛待买回，等回落成交后才重新挂出
@@ -271,9 +277,9 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
         if (ev.kind === 'held') {
           const h = held[lv.id]
           if (!h) continue
-          const trade = pushAuto(lv, 'sell', bar, h.shares)
+          const trade = pushAuto(lv, 'sell', bar, h.shares, { price: ev.price })
           if (!trade) continue
-          const proceedsNet = round2(lv.sellPrice * h.shares - trade.fee)
+          const proceedsNet = round2(trade.price * h.shares - trade.fee)
           addAvail(code, proceedsNet)
           occupied[code] = round2((occupied[code] ?? 0) - h.buyCost)
           delete held[lv.id]
@@ -288,13 +294,14 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
             note: `自动同步 (${barTag(bar)} K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档高抛卖出（动用底仓） @ ${fmtBarTime(bar)}`,
           })
           if (!trade) continue
-          const proceedsNet = round2(lv.sellPrice * shares - trade.fee)
+          const proceedsNet = round2(trade.price * shares - trade.fee)
           recycledCash[code] = round2((recycledCash[code] ?? 0) + proceedsNet)
           baseHeld -= shares
           upHeld[lv.id] = {
             levelId: lv.id,
             tradeId: trade.id,
             sellPrice: lv.sellPrice,
+            buyPrice: lv.buyPrice,
             shares,
             ts: bar.ts,
           }
@@ -308,10 +315,12 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
       const EPS = 1e-9
       type Ev = { kind: 'buyback'; lv: GridLevel; price: number } | { kind: 'buy'; lv: GridLevel; price: number }
       const evs: Ev[] = []
-      for (const lid of Object.keys(upHeld)) {
+      for (const [lid, p] of Object.entries(upHeld)) {
         const lv = upMap.get(lid)
         if (!lv) continue
-        if (lv.buyPrice >= to - EPS) evs.push({ kind: 'buyback', lv, price: lv.buyPrice })
+        // 高抛待买回同样按卖出时登记的回落价买回，不受后续基准重置影响
+        const bp = p.buyPrice ?? lv.buyPrice
+        if (bp >= to - EPS) evs.push({ kind: 'buyback', lv, price: bp })
       }
       for (const lv of levels) {
         if (held[lv.id] || !(lv.shares > 0)) continue
@@ -325,7 +334,8 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
           const p = upHeld[lv.id]
           if (!p) continue
           const shares = p.shares
-          const amount = round2(lv.buyPrice * shares)
+          const buybackPrice = p.buyPrice ?? lv.buyPrice
+          const amount = round2(buybackPrice * shares)
           const fee = calcFee(amount, strategy.fee)
           const cost = round2(amount + fee)
           if (!(cost > 0)) continue
@@ -335,6 +345,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
           }
           const trade = pushAuto(lv, 'buy', bar, shares, {
             net: 'base',
+            price: buybackPrice,
             note: `自动同步 (${barTag(bar)} K线) · ${NET_LABEL[lv.net]}第${Math.abs(lv.index)}档回落买回（补回底仓） @ ${fmtBarTime(bar)}`,
           })
           if (!trade) continue
@@ -363,6 +374,7 @@ export function replayFiveMin(input: ReplayInput): ReplayOutput {
             levelId: lv.id,
             tradeId: trade.id,
             buyPrice: lv.buyPrice,
+            sellPrice: lv.sellPrice,
             shares: lv.shares,
             buyCost: cost,
             ts: bar.ts,

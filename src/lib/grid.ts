@@ -1,5 +1,5 @@
 import type { FeeConfig, GridLevel, GridSpec } from '../types'
-import { calcFee, floorLot, round2, round4 } from './fee'
+import { calcFee, floorLot, round2, round4, roundTick } from './fee'
 
 /**
  * 小网：等比网格
@@ -20,7 +20,7 @@ export function downBuyPrices(basePrice: number, net: 'small' | 'large', step: n
   for (let i = 1; i <= Math.max(0, Math.floor(count)); i++) {
     const p = net === 'small' ? basePrice * Math.pow(1 - s, i) : basePrice - i * basePrice * s
     if (!(p > 0.001)) break
-    out.push(round4(p))
+    out.push(roundTick(p))
   }
   return out
 }
@@ -30,7 +30,7 @@ export function upSellPrices(basePrice: number, net: 'small' | 'large', step: nu
   const out: number[] = []
   const s = Math.max(0.0005, step)
   for (let k = 1; k <= Math.max(0, Math.floor(up)); k++) {
-    out.push(round4(net === 'small' ? basePrice / Math.pow(1 - s, k) : basePrice + k * basePrice * s))
+    out.push(roundTick(net === 'small' ? basePrice / Math.pow(1 - s, k) : basePrice + k * basePrice * s))
   }
   return out
 }
@@ -70,8 +70,8 @@ function makeLevel(
     net,
     index,
     dir,
-    buyPrice: round4(buyPrice),
-    sellPrice: round4(sellPrice),
+    buyPrice: roundTick(buyPrice),
+    sellPrice: roundTick(sellPrice),
     shares,
     buyAmount,
     sellAmount,
@@ -116,7 +116,8 @@ export function buildGrids(
     }
   }
   return prices.map((p, i) => {
-    const sell = net === 'small' ? p / (1 - step) : p + basePrice * step
+    // p 已按 roundTick 保留 3 位；卖出价也从「取整后的真实买入价」派生并再次 roundTick，保证与券商触发线逐分一致
+    const sell = net === 'small' ? roundTick(p / (1 - step)) : roundTick(p + basePrice * step)
     return makeLevel(code, net, i + 1, 'down', p, sell, shares, fee)
   })
 }
@@ -132,8 +133,8 @@ export function applyTurnComp(levels: GridLevel[], comp: number, fee: FeeConfig)
   if (!(c > 0)) return levels
   return levels.map((l) => {
     if (!(l.shares > 0)) return l
-    const buyPrice = round4(l.buyPrice * (1 - c))
-    const sellPrice = round4(l.sellPrice * (1 + c))
+    const buyPrice = roundTick(l.buyPrice * (1 - c))
+    const sellPrice = roundTick(l.sellPrice * (1 + c))
     const nl = makeLevel(l.code, l.net, l.index, l.dir ?? 'down', buyPrice, sellPrice, l.shares, fee)
     nl.id = l.id
     return nl
@@ -153,7 +154,8 @@ export function buildUpGrids(
   if (!(basePrice > 0) || shares <= 0) return []
   const s = Math.max(0.0005, step)
   return upSellPrices(basePrice, net, s, up).map((sell, i) => {
-    const buy = net === 'small' ? sell * (1 - s) : sell - basePrice * s
+    // 回落买回价 = 上一格卖出价（等比）或 卖出价 − 等差价差，同样统一 roundTick 到 3 位
+    const buy = roundTick(net === 'small' ? sell * (1 - s) : sell - basePrice * s)
     return makeLevel(code, net, -(i + 1), 'up', buy, sell, shares, fee)
   })
 }

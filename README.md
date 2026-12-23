@@ -432,3 +432,13 @@ GET  /api/pool/:strategyId             -> PoolSnapshot
 | 触发线统一来源 | 小网/大网/向上高抛档、K 线水平虚线、条件单参数卡、1m 自动记账匹配价位均从冻结后的 `comp.basePrice` 派生 |
 | 手动改写入口 | 仅「微调」弹窗保存（`setLiveStrategy`）或「记一笔 → 底仓买入」勾选同步成交价（`syncLiveBasePrice`）才改写基准并立即锁定 |
 | 一键对齐底仓成交均价 | 「微调」弹窗顶部新增醒目快捷按钮 `使用底仓实际成交均价（x.xxx）`，一键把草稿基准对齐到底仓实际成交均价，保存即锁定；实盘策略卡片左侧新增 🔒 图标提示「基准已锁定」 |
+
+### 双基准（小网 / 大网各自独立）+ 价格 3 位精度统一（2026-12-23）
+
+| 项 | 实现 |
+|---|---|
+| 数据结构 | `EtfPlan` 新增 `initialBasePrice`（初始建仓参考价，永不改动）、`smallBasePrice`（小网当前基准）、`largeBasePrice`（大网当前基准）、`autoResetBase`（默认 true）。`startPrice` / `live.basePrice` 仅作旧存档兼容字段；加载时自动迁移：`initialBasePrice = startPrice → live.basePrice → 当前参考价`，两网当前基准继承旧单一基准 |
+| 双基准独立计算 | `computeEtfPlan` 小网网格 + 小网高抛档由 `smallBasePrice` 派生，大网网格 + 大网高抛档由 `largeBasePrice` 派生；底仓目标份数只用 `initialBasePrice` 折算，不随成交重置漂移；实时快照/1m/5m/刷新行情仍只写 `meta.refPrice`，不改任何基准 |
+| 成交即重置（券商口径） | `src/lib/basePrice.ts` 纯函数 `applyFillBaseReset`：小网成交只把 `smallBasePrice` 重置为本次成交价，大网基准不变；大网成交只改 `largeBasePrice`；自动记账流水带 `gridNet`（高抛卖出 `net=base` 但触发网仍为 small/large），手动录入按账本解析出的网格归属判定；`autoResetBase=false` 退回固定锚点模式。批次内仍用批次开始时网格，批次结束重置后下一批按新基准重排；已持仓批次在 `AutoHeld.sellPrice` / `AutoUpHeld.buyPrice` 锁定各自止盈/买回价，不因重排误用新档位价 |
+| UI | 「实盘运行中策略」横栏显示 `小网基准 X.XXX · 大网基准 Y.YYY`，🔒 锁定提示含双基准，关闭自动重置显示「固定锚点」徽章；展开卡片显示双基准 / 初始基准 / 成交自动重置开关状态；「微调」弹窗拆成小网基准价、大网基准价两个独立输入，保留顶部 `使用底仓实际成交均价（x.xxx）` 一键写双基准，并新增 `成交后自动更新该网基准价（默认开启，与券商一致）` 开关；网格清单/条件单/K 线页同步按各自基准展示 |
+| 价格精度 | `fee.ts` 新增 `roundTick = (p) => Math.round((p + Number.EPSILON) * 1000) / 1000`；`grid.ts` 的小/大网买入价、卖出价、高抛卖出价、回落买回价、拐点补偿后触发价全部改用 `roundTick`，并保证小网卖出价从「已取整的买入价」派生（`roundTick(buyPrice / (1 - step))`），修复旧算法未取整买价直接除导致卖出价偏少 0.001 元的问题；全项目无 `Math.floor(price * 1000)/1000` 向下截断 |

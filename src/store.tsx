@@ -16,7 +16,8 @@ import type {
 import { computeKpi, computePortfolio, makePlan, type PortfolioResult } from './lib/engine'
 import { computePool, describeTradeImpact, matchTrades, openPositionShares, type MatchResult } from './lib/trade'
 import { storage } from './lib/storage'
-import { computeBasePct } from './lib/fee'
+import { computeBasePct, roundTick } from './lib/fee'
+import { applyFillBaseReset, fillNetsOf, type BaseFill } from './lib/basePrice'
 import { allocatePlans, setPlanWeight } from './lib/allocate'
 import { computeSmartGrid, featuresOf } from './lib/smartGrid'
 import { buildDemoTrades, demoTradesStale, isDemoTrade } from './lib/demoTrades'
@@ -129,9 +130,17 @@ interface Store {
   setAutoRefresh: (v: boolean) => void
   /** 确认启用：保存规则并把「策略启用时间」记入自动同步起点（不生成任何成交单） */
   confirmEnable: () => void
-  /** 实盘微调策略（基准价/小网/大网/拐点补偿）：只改后续触发线，不删除也不重算历史流水 */
-  setLiveStrategy: (code: string, live: LiveStrategy, summary: string) => void
-  /** 记底仓时顺手把实际成交价同步为网格起始基准价 */
+  /**
+   * 实盘微调策略（小网/大网基准价、步长、格数、份数、拐点补偿）：
+   * 只改后续触发线，不删除也不重算历史流水
+   */
+  setLiveStrategy: (
+    code: string,
+    live: LiveStrategy,
+    summary: string,
+    base?: { smallBasePrice?: number; largeBasePrice?: number; autoResetBase?: boolean },
+  ) => void
+  /** 记底仓时顺手把实际成交价同步为小网/大网当前基准价（initialBasePrice 永不变） */
   syncLiveBasePrice: (code: string, price: number, summary?: string) => void
   /** 恢复为最初推荐值：清空实盘微调并回到智能推荐参数（历史流水保持不变） */
   restoreLiveStrategy: (code: string) => void
@@ -224,14 +233,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       let plans = s.plans.map((p) => {
         if (p.code !== code) return p
         const merged = { ...p, ...patch }
-        // 勾选启用瞬间冻结基准价（已有 startPrice / live.basePrice 的不覆盖），避免之后跟着实时行情漂移
-        if (
-          patch.enabled === true &&
-          !(merged.startPrice && merged.startPrice > 0) &&
-          !(merged.live?.basePrice && merged.live.basePrice > 0)
-        ) {
-          const px = ETF_MAP[code]?.refPrice
-          if (px && px > 0) merged.startPrice = Number(px.toFixed(4))
+        // 勾选启用瞬间冻结初始基准与小网/大网当前基准（已有锚点的绝不覆盖），避免跟着实时行情漂移
+        if (patch.enabled === true) {
+          const rawPx = ETF_MAP[code]?.refPrice
+          const px = rawPx && rawPx > 0 ? roundTick(rawPx) : undefined
+          if (px) {
+            if (!(merged.startPrice && merged.startPrice > 0)) merged.startPrice = px
+            if (!(merged.initialBasePrice && merged.initialBasePrice > 0)) merged.initialBasePrice = merged.startPrice
+            const legacyLive = merged.live?.basePrice && merged.live.basePrice > 0 ? roundTick(merged.live.basePrice) : undefined
+            if (!(merged.smallBasePrice && merged.smallBasePrice > 0)) merged.smallBasePrice = legacyLive ?? merged.initialBasePrice
+            if (!(merged.largeBasePrice && merged.largeBasePrice > 0)) merged.largeBasePrice = legacyLive ?? merged.initialBasePrice
+            if (merged.autoResetBase === undefined) merged.autoResetBase = true
+          }
         }
         return merged
       })
@@ -413,10 +426,31 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
       let next: EtfPlan[]
       const frozen = (p: EtfPlan): EtfPlan => {
-        if (p.startPrice && p.startPrice > 0) return p
-        if (p.live?.basePrice && p.live.basePrice > 0) return p
-        const px = ETF_MAP[p.code]?.refPrice
-        return px && px > 0 ? { ...p, startPrice: Number(px.toFixed(4)) } : p
+        if (
+          p.initialBasePrice &&
+          p.initialBasePrice > 0 &&
+          p.smallBasePrice &&
+          p.smallBasePrice > 0 &&
+          p.largeBasePrice &&
+          p.largeBasePrice > 0
+        ) {
+          return p.autoResetBase === undefined ? { ...p, autoResetBase: true } : p
+        }
+        const rawPx = ETF_MAP[p.code]?.refPrice
+        const px = rawPx && rawPx > 0 ? roundTick(rawPx) : undefined
+        const legacyLive = p.live?.basePrice && p.live.basePrice > 0 ? roundTick(p.live.basePrice) : undefined
+        const initial =
+          p.initialBasePrice && p.initialBasePrice > 0
+            ? p.initialBasePrice
+            : (p.startPrice && p.startPrice > 0 ? p.startPrice : (legacyLive ?? px))
+        return {
+          ...p,
+          startPrice: p.startPrice ?? initial,
+          initialBasePrice: initial,
+          smallBasePrice: p.smallBasePrice && p.smallBasePrice > 0 ? p.smallBasePrice : (legacyLive ?? initial),
+          largeBasePrice: p.largeBasePrice && p.largeBasePrice > 0 ? p.largeBasePrice : (legacyLive ?? initial),
+          autoResetBase: p.autoResetBase !== false,
+        }
       }
       if (mode === 'append') {
         // 只补缺失的模板标的；已在列表里的模板标的顺手勾上，不改用户权重
@@ -490,7 +524,26 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const before = matchTrades(trades, ctx)
       const after = matchTrades([...trades, trade], ctx)
       setTrades((prev) => [...prev, trade])
-      return describeTradeImpact(before, after, trade.id) ?? '已记账，全账本已实时联动重算'
+      // 成交后重置对应网基准（小网成交只动 smallBasePrice，大网成交只动 largeBasePrice）
+      let resetNote = ''
+      const lt = after.byTrade[trade.id]
+      const nets = lt ? fillNetsOf(lt) : []
+      const plan = strategy.plans.find((p) => p.code === trade.code)
+      if (nets.length && plan && plan.autoResetBase !== false) {
+        const fills: BaseFill[] = nets.map((net) => ({ code: trade.code, net, price: trade.price }))
+        const preview = applyFillBaseReset(strategy.plans, fills)
+        if (preview.changes.length) {
+          setStrategyRaw((s) => {
+            const r = applyFillBaseReset(s.plans, fills)
+            return r.changes.length ? { ...s, updatedAt: new Date().toISOString(), plans: r.plans } : s
+          })
+          resetNote = preview.changes
+            .map((c) => `${c.net === 'small' ? '小网' : '大网'}基准已重置为 ${c.to.toFixed(3)}`)
+            .join('、')
+        }
+      }
+      const impact = describeTradeImpact(before, after, trade.id) ?? '已记账，全账本已实时联动重算'
+      return resetNote ? `${impact}；${resetNote}` : impact
     },
     [strategy, livePortfolio, trades],
   )
@@ -648,6 +701,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             const add = fresh.filter((t) => !ids.has(t.id))
             return add.length ? [...prev, ...add] : prev
           })
+          // 本次自动成交后，仅重置对应网基准（按时间取每网最后一笔成交价；大网/小网互不影响）
+          const fills: BaseFill[] = []
+          for (const t of [...fresh].sort((a, b) => Date.parse(a.time) - Date.parse(b.time))) {
+            for (const net of fillNetsOf(t)) fills.push({ code: t.code, net, price: t.price })
+          }
+          if (fills.length) {
+            setStrategyRaw((s) => {
+              const r = applyFillBaseReset(s.plans, fills)
+              return r.changes.length ? { ...s, updatedAt: new Date().toISOString(), plans: r.plans } : s
+            })
+          }
         }
         setAutoSync(out.state)
         for (const [code, close] of Object.entries(latestClose)) {
@@ -722,44 +786,74 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const confirmEnable = useCallback(() => {
     const now = new Date().toISOString()
-    setStrategyRaw((s) => ({
-      ...s,
-      updatedAt: now,
-      // 启用时锁定各标的的起始参考价（已有 startPrice 的不覆盖，保留最早启用时的锚点）
-      plans: s.plans.map((p) =>
-        p.enabled && !(p.startPrice && p.startPrice > 0)
-          ? { ...p, startPrice: ETF_MAP[p.code]?.refPrice ?? undefined }
-          : p,
-      ),
-    }))
+    setStrategyRaw((s) => {
+      let changed = false
+      const plans = s.plans.map((p) => {
+        if (!p.enabled) return p
+        if (
+          p.initialBasePrice &&
+          p.initialBasePrice > 0 &&
+          p.smallBasePrice &&
+          p.smallBasePrice > 0 &&
+          p.largeBasePrice &&
+          p.largeBasePrice > 0
+        ) {
+          return p
+        }
+        const rawPx = ETF_MAP[p.code]?.refPrice
+        const px = rawPx && rawPx > 0 ? roundTick(rawPx) : undefined
+        const legacyLive = p.live?.basePrice && p.live.basePrice > 0 ? roundTick(p.live.basePrice) : undefined
+        const initial =
+          p.initialBasePrice && p.initialBasePrice > 0
+            ? p.initialBasePrice
+            : (p.startPrice && p.startPrice > 0 ? p.startPrice : (legacyLive ?? px))
+        if (!(initial && initial > 0)) return p
+        changed = true
+        return {
+          ...p,
+          startPrice: p.startPrice ?? initial,
+          initialBasePrice: initial,
+          smallBasePrice: p.smallBasePrice && p.smallBasePrice > 0 ? p.smallBasePrice : (legacyLive ?? initial),
+          largeBasePrice: p.largeBasePrice && p.largeBasePrice > 0 ? p.largeBasePrice : (legacyLive ?? initial),
+          autoResetBase: p.autoResetBase !== false,
+        }
+      })
+      return changed ? { ...s, updatedAt: now, plans } : s
+    })
     setAutoSync((s) => (s.enabledAt ? s : { ...s, enabledAt: now }))
   }, [])
 
-  /** 实盘微调策略：只写 plan.live / liveLog，不动 trades / autoSync */
-  const setLiveStrategy = useCallback((code: string, live: LiveStrategy, summary: string) => {
+  /** 实盘微调策略：只写 plan.live / liveLog 与小网/大网基准锚点，不动 trades / autoSync */
+  const setLiveStrategy = useCallback<Store['setLiveStrategy']>((code, live, summary, base) => {
     const now = new Date().toISOString()
     setStrategyRaw((s) => ({
       ...s,
       updatedAt: now,
-      plans: s.plans.map((p) =>
-        p.code === code
-          ? {
-              ...p,
-              live: { ...live, updatedAt: now },
-              liveLog: [...(p.liveLog ?? []), { at: now, kind: 'manual' as const, text: summary }].slice(-40),
-            }
-          : p,
-      ),
+      plans: s.plans.map((p) => {
+        if (p.code !== code) return p
+        const next: EtfPlan = {
+          ...p,
+          live: { ...live, updatedAt: now },
+          liveLog: [...(p.liveLog ?? []), { at: now, kind: 'manual' as const, text: summary }].slice(-40),
+        }
+        if (base?.smallBasePrice && base.smallBasePrice > 0) next.smallBasePrice = roundTick(base.smallBasePrice)
+        if (base?.largeBasePrice && base.largeBasePrice > 0) next.largeBasePrice = roundTick(base.largeBasePrice)
+        if (base?.autoResetBase !== undefined) next.autoResetBase = base.autoResetBase
+        return next
+      }),
     }))
   }, [])
 
+  /** 记底仓时同步成交价为小网/大网当前基准（initialBasePrice 永不改动） */
   const syncLiveBasePrice = useCallback((code: string, price: number, summary?: string) => {
     if (!(price > 0)) return
     const now = new Date().toISOString()
+    const next = roundTick(price)
     setStrategyRaw((s) => {
       const target = s.plans.find((p) => p.code === code)
       if (!target) return s
-      const prev = target.live?.basePrice ?? target.startPrice ?? ETF_MAP[code]?.refPrice ?? price
+      const prev =
+        target.smallBasePrice ?? target.live?.basePrice ?? target.initialBasePrice ?? target.startPrice ?? ETF_MAP[code]?.refPrice ?? price
       return {
         ...s,
         updatedAt: now,
@@ -767,7 +861,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           p.code === code
             ? {
                 ...p,
-                live: { ...(p.live ?? {}), basePrice: Number(price.toFixed(4)), updatedAt: now },
+                smallBasePrice: next,
+                largeBasePrice: next,
                 liveLog: [
                   ...(p.liveLog ?? []),
                   {
@@ -775,7 +870,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
                     kind: 'base-sync' as const,
                     text:
                       summary ??
-                      `记底仓按实际成交价同步基准价 ${prev.toFixed(3)} → ${price.toFixed(3)}`,
+                      `记底仓按实际成交价同步小网/大网基准价 ${prev.toFixed(3)} → ${price.toFixed(3)}`,
                   },
                 ].slice(-40),
               }
@@ -790,21 +885,32 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setStrategyRaw((s) => ({
       ...s,
       updatedAt: now,
-      plans: s.plans.map((p) =>
-        p.code === code
-          ? {
-              ...p,
-              live: undefined,
-              smallAuto: true,
-              largeAuto: true,
-              basePctAuto: true,
-              liveLog: [
-                ...(p.liveLog ?? []),
-                { at: now, kind: 'restore' as const, text: '恢复为最初推荐值（清除实盘微调；历史流水不变）' },
-              ].slice(-40),
-            }
-          : p,
-      ),
+      plans: s.plans.map((p) => {
+        if (p.code !== code) return p
+        const initial =
+          p.initialBasePrice && p.initialBasePrice > 0
+            ? p.initialBasePrice
+            : p.startPrice && p.startPrice > 0
+              ? p.startPrice
+              : p.smallBasePrice
+        return {
+          ...p,
+          live: undefined,
+          smallAuto: true,
+          largeAuto: true,
+          basePctAuto: true,
+          ...(initial && initial > 0 ? { smallBasePrice: initial, largeBasePrice: initial } : {}),
+          autoResetBase: true,
+          liveLog: [
+            ...(p.liveLog ?? []),
+            {
+              at: now,
+              kind: 'restore' as const,
+              text: '恢复为最初推荐值（清除实盘微调，小网/大网基准回到初始基准；历史流水不变）',
+            },
+          ].slice(-40),
+        }
+      }),
     }))
   }, [])
 

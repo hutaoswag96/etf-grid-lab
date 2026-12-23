@@ -3,6 +3,12 @@ import type { FeeConfig } from '../types'
 export const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v))
 export const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100
 export const round4 = (v: number) => Math.round((v + Number.EPSILON) * 10000) / 10000
+/**
+ * 标准 3 位小数价格取整（ETF 最小报价单位 0.001 元）
+ * 统一用四舍五入 + Number.EPSILON 消除 x.xxx999999 浮点误差；
+ * 禁止再用 Math.floor(price * 1000) / 1000 向下截断触发价/配对价。
+ */
+export const roundTick = (p: number) => Math.round((p + Number.EPSILON) * 1000) / 1000
 
 /**
  * 场内 ETF 手续费（免收印花税）

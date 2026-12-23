@@ -15,7 +15,7 @@ import {
 import { useStore } from '../store'
 import type { GridLevel } from '../types'
 import { Card, SectionHeader, Segmented, useToast, Badge } from '../components/ui'
-import { money, pct, round2, calcFee } from '../lib/fee'
+import { money, pct, round2, roundTick, calcFee } from '../lib/fee'
 import { OrderTicketCard, buildTicket } from '../components/OrderTicket'
 import { openPositionShares } from '../lib/trade'
 
@@ -58,7 +58,9 @@ export default function OrdersPage() {
   }
 
   const meta = active.meta
-  const price = active.basePrice // 实盘生效基准价（网格起点）
+  // 小网 / 大网各自独立的当前基准价（现价只用于市值与底仓折算）
+  const smallBase = active.smallBasePrice
+  const largeBase = active.largeBasePrice
   const curPrice = meta.refPrice
   const capBase = strategy.capitalMode === 'shared' ? pool.poolTotal : active.cashAmount
   const grids = net === 'small' ? active.smallGrids : active.largeGrids
@@ -74,21 +76,21 @@ export default function OrdersPage() {
   const bothUsed = active.smallCapitalUsed + active.largeCapitalUsed
 
   /** 区间：下限 = 最深买入档；上限 = 最高卖出档，且至少预留上延 +25%（底仓不多时也不至于只铺到现价） */
-  const lowerOf = (list: GridLevel[]) => {
+  const lowerOf = (list: GridLevel[], base: number) => {
     const filled = list.filter((g) => g.shares > 0)
-    return filled.length ? Math.min(...filled.map((g) => g.buyPrice)) : price
+    return filled.length ? Math.min(...filled.map((g) => g.buyPrice)) : base
   }
   const UP_TARGET = 0.25
-  const upperOf = (up: GridLevel[]) => {
+  const upperOf = (up: GridLevel[], base: number) => {
     const ups = up.filter((g) => g.shares > 0)
     const fromGrids = ups.length ? Math.max(...ups.map((g) => g.sellPrice)) : 0
-    return Math.max(Number((price * (1 + UP_TARGET)).toFixed(3)), fromGrids)
+    return Math.max(roundTick(base * (1 + UP_TARGET)), fromGrids)
   }
 
-  const smallLower = lowerOf(active.smallGrids)
-  const smallUpper = upperOf(active.smallUpGrids)
-  const largeLower = lowerOf(active.largeGrids)
-  const largeUpper = upperOf(active.largeUpGrids)
+  const smallLower = lowerOf(active.smallGrids, smallBase)
+  const smallUpper = upperOf(active.smallUpGrids, smallBase)
+  const largeLower = lowerOf(active.largeGrids, largeBase)
+  const largeUpper = upperOf(active.largeUpGrids, largeBase)
 
   /* ------------------------------ 底仓 ------------------------------ */
   const held = openShares[active.code] ?? 0
@@ -174,7 +176,7 @@ export default function OrdersPage() {
                 {
                   l: '底仓份数',
                   v: `${num(active.baseShares)} 份`,
-                  s: `现价 ${price.toFixed(3)} · 100 股整数倍`,
+                  s: `现价 ${curPrice.toFixed(3)} · 100 股整数倍`,
                 },
                 {
                   l: held > 0 ? '当前已持有 / 需补足' : '当前已持有',
@@ -234,7 +236,7 @@ export default function OrdersPage() {
       {/* 汇总条 */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5">
         {[
-          { l: '基准价（实盘起始）', v: price.toFixed(3), c: 'var(--text)' },
+          { l: '小网基准 / 大网基准', v: `${smallBase.toFixed(3)} / ${largeBase.toFixed(3)}`, c: 'var(--text)' },
           {
             l: '小网区间',
             v: `${smallLower.toFixed(3)} ~ ${smallUpper.toFixed(3)}`,
@@ -307,16 +309,16 @@ export default function OrdersPage() {
                 name="小网 · 等比"
                 range={`${smallLower.toFixed(3)} ~ ${smallUpper.toFixed(3)}`}
                 used={`¥${money(active.smallCapitalUsed, 0)} / 预算 ¥${money(active.smallBudget, 0)}`}
-                depth={`-${((1 - smallLower / price) * 100).toFixed(1)}%`}
-                up={`+${(((smallUpper - price) / price) * 100).toFixed(1)}%`}
+                depth={`-${((1 - smallLower / smallBase) * 100).toFixed(1)}%`}
+                up={`+${(((smallUpper - smallBase) / smallBase) * 100).toFixed(1)}%`}
               />
               <BoundaryRow
                 color="var(--large)"
                 name="大网 · 等差"
                 range={`${largeLower.toFixed(3)} ~ ${largeUpper.toFixed(3)}`}
                 used={`¥${money(active.largeCapitalUsed, 0)} / 预算 ¥${money(active.largeBudget, 0)}`}
-                depth={`-${((1 - largeLower / price) * 100).toFixed(1)}%`}
-                up={`+${(((largeUpper - price) / price) * 100).toFixed(1)}%`}
+                depth={`-${((1 - largeLower / largeBase) * 100).toFixed(1)}%`}
+                up={`+${(((largeUpper - largeBase) / largeBase) * 100).toFixed(1)}%`}
               />
             </div>
             <div className="mt-2.5 pt-2.5 space-y-1.5" style={{ borderTop: '1px solid var(--border)' }}>
@@ -400,8 +402,8 @@ export default function OrdersPage() {
           <>
             <div className="px-3.5 pb-2 text-[10.5px] muted">
               {net === 'small'
-                ? `等比：P[i] = ${price.toFixed(3)} × (1 − ${pct(active.smallStep, 2)})^i，卖出价 = P[i] ÷ (1 − 步长)`
-                : `等差：每格 ${(price * active.largeStep).toFixed(3)} 元，P[i] = ${price.toFixed(3)} − i × 价差，卖出 = P[i] + 价差`}
+                ? `等比：P[i] = ${smallBase.toFixed(3)} × (1 − ${pct(active.smallStep, 2)})^i，卖出价 = P[i] ÷ (1 − 步长)`
+                : `等差：每格 ${roundTick(largeBase * active.largeStep).toFixed(3)} 元，P[i] = ${largeBase.toFixed(3)} − i × 价差，卖出 = P[i] + 价差`}
               {' · '}全档统一 {num(net === 'small' ? active.smallShares : active.largeShares)} 份
             </div>
             <div style={{ maxHeight: 520, overflow: 'auto' }}>
