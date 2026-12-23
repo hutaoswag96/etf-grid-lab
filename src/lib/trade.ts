@@ -224,7 +224,9 @@ export function matchTrades(trades: Trade[], ctx?: LedgerContext): MatchResult {
         if (hs.remainingShares <= 0) continue
         const take = Math.min(remaining, hs.remainingShares)
         const buyFeeShare = round2((fee / shares) * take)
-        const sellFeeShare = round2((hs.proceeds / hs.shares) * take)
+        // 卖出费 = 卖出总额（按价×份数，含费前）− 净回笼现金；按份数比例分摊（旧实现误把净回笼额当成手续费）
+        const sellFeeTotal = Math.max(0, round2(hs.sellPrice * hs.shares - hs.proceeds))
+        const sellFeeShare = round2((sellFeeTotal / hs.shares) * take)
         const buyCost = round2(price * take + buyFeeShare)
         const sellProceeds = round2((hs.proceeds / hs.shares) * take)
         const grossProfit = round2((hs.sellPrice - price) * take)

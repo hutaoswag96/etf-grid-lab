@@ -284,6 +284,14 @@ export default function LedgerPage() {
   const shownPositions = filterCode ? positions.filter((p) => p.code === filterCode) : positions
   const shownFlows = filterCode ? poolFlows.filter((t) => t.code === filterCode) : poolFlows
   const shownMatches = filterCode ? matched.matches.filter((m) => m.code === filterCode) : matched.matches
+  // 已完成配对 = 网格低吸高抛配对 + 底仓高抛→回落回补波段（先卖后买同样算一个完整波段）
+  const shownBaseSwings = filterCode
+    ? matched.baseSwingMatches.filter((m) => m.code === filterCode)
+    : matched.baseSwingMatches
+  const shownPairs = [...shownMatches, ...shownBaseSwings].sort(
+    (a, b) => Date.parse(b.closedAt) - Date.parse(a.closedAt),
+  )
+  const shownPairsProfit = round2(shownPairs.reduce((s, m) => s + m.netProfit, 0))
 
   /* ---------- 双通道展示：实时快照 / 1m 覆盖 ---------- */
   const tradingNow = isTradingNow()
@@ -1113,8 +1121,12 @@ export default function LedgerPage() {
           title="交易流水"
           sub={
             filterCode
-              ? `仅看 ${filterCode} · ${shownFlows.length} 笔（全部 ${trades.length} 笔）· 已完成配对 ${shownMatches.length} 对`
-              : `共 ${trades.length} 笔 · 已完成配对 ${matched.matches.length} 对 · 未平 ${matched.openLots.length} 批`
+              ? `仅看 ${filterCode} · ${shownFlows.length} 笔（全部 ${trades.length} 笔）· 已完成配对 ${shownMatches.length} 对${
+                  shownBaseSwings.length ? ` + 高抛波段 ${shownBaseSwings.length} 对` : ''
+                }`
+              : `共 ${trades.length} 笔 · 已完成配对 ${matched.matches.length} 对${
+                  matched.baseSwingMatches.length ? ` + 高抛波段 ${matched.baseSwingMatches.length} 对` : ''
+                } · 未平 ${matched.openLots.length} 批`
           }
           icon={<BookOpen size={14} />}
           right={
@@ -1272,6 +1284,15 @@ export default function LedgerPage() {
                         自动
                       </span>
                     )}
+                    {t.side === 'sell' && t.inputNet !== 'auto' && t.inputNet !== t.resolvedNet && (
+                      <span
+                        className="ml-1 text-[9px]"
+                        style={{ color: 'var(--warn)' }}
+                        title={`按你记的「${NET_LABEL[t.inputNet]}」卖出，但该网没有未平买入批次，自动扣减底仓并记入「高抛待回补」，后续买入会优先配对结算波段`}
+                      >
+                        {NET_LABEL[t.inputNet]}高抛·扣底仓
+                      </span>
+                    )}
                     {t.allocations.length > 1 && (
                       <div className="text-[9px] mt-0.5 muted num">
                         {t.allocations
@@ -1346,10 +1367,19 @@ export default function LedgerPage() {
               title="自动配对结果（一买一卖 = 一个波段）"
               sub={
                 filterCode
-                  ? `仅看 ${filterCode} · 网格卖出按触发价最接近、其次 FIFO 自动配对平仓，净盈亏已扣双边手续费`
-                  : '网格卖出按触发价最接近、其次 FIFO 自动配对平仓，净盈亏已扣双边手续费'
+                  ? `仅看 ${filterCode} · 含网格低吸高抛配对 + 先卖后买的高抛回补波段，净盈亏已扣双边手续费`
+                  : '含网格低吸高抛配对 + 先卖后买的高抛回补波段（卖价 → 买回价），净盈亏已扣双边手续费'
               }
               icon={<Wallet size={14} />}
+              right={
+                <span className="text-[10.5px] muted num">
+                  共 {shownPairs.length} 对（网格 {shownMatches.length}
+                  {shownBaseSwings.length ? ` · 高抛波段 ${shownBaseSwings.length}` : ''}）· 净盈亏{' '}
+                  <b style={{ color: shownPairsProfit >= 0 ? 'var(--up)' : 'var(--down)' }}>
+                    {shownPairsProfit >= 0 ? '+' : '−'}¥{money(Math.abs(shownPairsProfit), 2)}
+                  </b>
+                </span>
+              }
             />
           </div>
           <div className="overflow-auto" style={{ maxHeight: 380 }}>
@@ -1358,7 +1388,7 @@ export default function LedgerPage() {
                 <tr>
                   <th>平仓时间</th>
                   <th>标的</th>
-                  <th>归属</th>
+                  <th>归属 / 类型</th>
                   <th>买价</th>
                   <th>卖价</th>
                   <th>份数</th>
@@ -1369,18 +1399,36 @@ export default function LedgerPage() {
                 </tr>
               </thead>
               <tbody>
-                {[...shownMatches]
-                  .sort((a, b) => new Date(b.closedAt).getTime() - new Date(a.closedAt).getTime())
-                  .map((m) => (
+                {shownPairs.map((m) => {
+                  const isSwing = m.kind === 'base-swing'
+                  return (
                     <tr key={m.id}>
                       <td className="muted num" style={{ fontSize: 11 }}>
                         {new Date(m.closedAt).toLocaleDateString('zh-CN')}
                       </td>
                       <td className="mono">{m.code}</td>
                       <td>
-                        <Badge color={NET_COLOR[m.net]} bg={`${NET_COLOR[m.net]}18`}>
-                          {NET_LABEL[m.net]}
-                        </Badge>
+                        {isSwing ? (
+                          <>
+                            <Badge color="var(--base)" bg="var(--base-bg)">
+                              底仓
+                            </Badge>
+                            <span
+                              className="ml-1 text-[9px]"
+                              style={{ color: 'var(--warn)' }}
+                              title="先卖出（扣减底仓）→ 回落后买回，结算波段净赚；本金回到底仓回笼现金，不混入共用池"
+                            >
+                              高抛波段
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Badge color={NET_COLOR[m.net]} bg={`${NET_COLOR[m.net]}18`}>
+                              {NET_LABEL[m.net]}
+                            </Badge>
+                            <span className="ml-1 text-[9px] muted">网格</span>
+                          </>
+                        )}
                       </td>
                       <td className="num">{m.buyPrice.toFixed(3)}</td>
                       <td className="num">{m.sellPrice.toFixed(3)}</td>
@@ -1396,8 +1444,9 @@ export default function LedgerPage() {
                       </td>
                       <td className="num">{pct(m.netReturn, 2)}</td>
                     </tr>
-                  ))}
-                {!shownMatches.length && (
+                  )
+                })}
+                {!shownPairs.length && (
                   <tr>
                     <td colSpan={10} className="text-center muted py-8">
                       {filterCode ? `${filterCode} 暂无已完成波段` : '暂无已完成波段'}
@@ -1411,20 +1460,34 @@ export default function LedgerPage() {
 
         <div className="space-y-3">
           <Card>
-            <SectionHeader title="已实现利润（按标的）" sub="卖出回流后计入共用池可用额度" icon={<Wallet size={14} />} />
+            <SectionHeader
+              title="已实现利润（按标的）"
+              sub="网格卖出回流进共用池；高抛波段净赚计入底仓回笼现金"
+              icon={<Wallet size={14} />}
+            />
             <div className="space-y-2">
               {livePortfolio.etfs.map((e) => {
-                const v = realized[e.code] || 0
-                const max = Math.max(1, ...Object.values(realized).map(Math.abs))
+                const gridP = realized[e.code] || 0
+                const swingP = matched.baseSwingProfit[e.code] || 0
+                const v = round2(gridP + swingP)
+                const max = Math.max(1, ...livePortfolio.etfs.map((x) => Math.abs((realized[x.code] || 0) + (matched.baseSwingProfit[x.code] || 0))))
                 return (
                   <div key={e.code}>
-                    <div className="flex items-center justify-between text-[11px] mb-1">
-                      <span>
+                    <div className="flex items-center justify-between text-[11px] mb-1 gap-2">
+                      <span className="truncate">
                         <span className="mono">{e.code}</span> <span className="muted">{e.meta.shortName}</span>
                       </span>
-                      <span className="num" style={{ color: v >= 0 ? 'var(--up)' : 'var(--down)' }}>
-                        {v >= 0 ? '+' : ''}
-                        {money(v, 2)}
+                      <span className="num shrink-0 text-right">
+                        <span style={{ color: v >= 0 ? 'var(--up)' : 'var(--down)', fontWeight: 600 }}>
+                          {v >= 0 ? '+' : '−'}¥{money(Math.abs(v), 2)}
+                        </span>
+                        {(Math.abs(gridP) > 0.004 || Math.abs(swingP) > 0.004) && (
+                          <span className="block text-[9px] muted font-normal">
+                            网格 {gridP >= 0 ? '+' : '−'}
+                            {money(Math.abs(gridP), 2)} · 高抛波段 {swingP >= 0 ? '+' : '−'}
+                            {money(Math.abs(swingP), 2)}
+                          </span>
+                        )}
                       </span>
                     </div>
                     <div className="h-[4px] rounded-full overflow-hidden" style={{ background: 'var(--border)' }}>
@@ -1450,6 +1513,11 @@ export default function LedgerPage() {
                 { l: '累计流出', v: poolFlows.filter((f) => f.delta < 0).reduce((s, f) => s + f.delta, 0), c: 'var(--muted)' },
                 { l: '池内净变动', v: poolFlows.reduce((s, f) => s + f.delta, 0), c: 'var(--text)' },
                 { l: '已实现网格利润', v: matched.realizedProfit, c: 'var(--up)' },
+                {
+                  l: '底仓波段净赚',
+                  v: round2(Object.values(matched.baseSwingProfit).reduce((s, v) => s + v, 0)),
+                  c: 'var(--base)',
+                },
                 { l: '底仓回笼现金', v: kpi.baseRecycledCash, c: 'var(--base)' },
                 { l: '总资产', v: kpi.totalAssets, c: 'var(--text)' },
               ].map((x) => (
@@ -1462,7 +1530,7 @@ export default function LedgerPage() {
               ))}
             </div>
             <div className="text-[10px] muted mt-2 leading-relaxed">
-              池余额 = 池总量 + 已实现网格利润 − 网格未平买入占用。总资产 = 持仓市值 ¥{money(kpi.openMarketValue, 2)} + 共用池可用 ¥{money(kpi.poolAvailable, 2)} + 底仓回笼 ¥{money(kpi.baseRecycledCash, 2)}。
+              池余额 = 池总量 + 已实现网格利润 − 网格未平买入占用。总资产 = 持仓市值 ¥{money(kpi.openMarketValue, 2)} + 共用池可用 ¥{money(kpi.poolAvailable, 2)} + 底仓回笼 ¥{money(kpi.baseRecycledCash, 2)}（含先卖后买的高抛波段净赚）。
             </div>
           </Card>
         </div>
@@ -1473,7 +1541,7 @@ export default function LedgerPage() {
         <div className="px-3.5 pt-3 pb-2">
           <SectionHeader
             title="底仓高抛（待低吸回补）"
-            sub="网格不足时自动扣减底仓生成；后续买入优先配对成完整波段，恢复底仓并结算净赚（不混入网内利润）"
+            sub="先卖后买：小网/大网卖出时若该网没有未平买入（如向上高抛档），自动扣底仓并在此登记待回补；后续买回优先配对成完整波段，净赚同时显示在「自动配对结果」并计入底仓回笼现金"
             icon={<ArrowUpRight size={14} />}
             right={
               <span className="text-[10.5px] muted num">

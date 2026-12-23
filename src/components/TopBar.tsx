@@ -94,7 +94,10 @@ export function TopBar() {
 export function KpiCards() {
   const { kpi, pool, matched, strategy, portfolio, ui, setUi } = useStore()
   const [poolOpen, setPoolOpen] = useState(false)
-  const profit = kpi.realizedProfit
+  const gridProfit = kpi.realizedProfit
+  const swingProfit = round2(Object.values(matched.baseSwingProfit).reduce((s, v) => s + v, 0))
+  // 累计已实现收益 = 网格配对利润 + 先卖后买的高抛波段净赚（两者合计才是真正落袋的收益）
+  const profit = round2(gridProfit + swingProfit)
   const profitUp = profit >= 0
   const poolRows = Object.entries(pool.byCode)
   // 统一分母：各标的占比 = 该标的占用 / 共用池总量；用最大项吸收四舍五入残差，保证小标签之和严格等于顶部总占用
@@ -122,10 +125,14 @@ export function KpiCards() {
       barColor: kpi.poolUsage > 0.85 ? 'var(--danger)' : 'var(--base)',
     },
     {
-      label: '累计已实现网格利润',
+      label: '累计已实现收益（网格 + 波段）',
       value: `${profitUp ? '+' : '−'}¥${money(Math.abs(profit), 2)}`,
       color: profitUp ? 'var(--up)' : 'var(--down)',
-      sub: `已完成 ${matched.matches.length} 对 · 未平 ${matched.openLots.length} 批`,
+      sub: `网格 ${gridProfit >= 0 ? '+' : '−'}¥${money(Math.abs(gridProfit), 2)}${
+        matched.baseSwingMatches.length ? ` · 高抛波段 ${swingProfit >= 0 ? '+' : '−'}¥${money(Math.abs(swingProfit), 2)}` : ''
+      } · 已完成 ${matched.matches.length + matched.baseSwingMatches.length} 对 · 未平 ${matched.openLots.length} 批`,
+      title:
+        '网格配对利润回流共用池；先卖后买的高抛波段净赚计入底仓回笼现金。两者合计 = 累计已实现收益',
       bar: null as number | null,
     },
     {
