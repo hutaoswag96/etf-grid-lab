@@ -124,7 +124,7 @@ export default function LedgerPage() {
   const [open, setOpen] = useState(false)
   const backupRef = useRef<HTMLInputElement>(null)
   const [calOpen, setCalOpen] = useState(false)
-  const [calTargets, setCalTargets] = useState<Record<string, { shares: string; cost: string }>>({})
+  const [calTargets, setCalTargets] = useState<Record<string, { shares: string; price: string }>>({})
   const [editing, setEditing] = useState<LedgerTrade | null>(null)
   const [editForm, setEditForm] = useState<{ price: number; shares: number; fee: number; time: string; note: string }>({
     price: 0,
@@ -489,12 +489,14 @@ export default function LedgerPage() {
   }
 
   const openCalibrate = () => {
-    const init: Record<string, { shares: string; cost: string }> = {}
+    const init: Record<string, { shares: string; price: string }> = {}
     for (const e of livePortfolio.etfs) {
       const ps = matched.positionsByCode[e.code]
+      const cur = openSharesMap[e.code] ?? 0
+      const curCost = round2((ps?.baseCost ?? 0) + (ps?.gridCost ?? 0))
       init[e.code] = {
-        shares: String(openSharesMap[e.code] ?? 0),
-        cost: round2((ps?.baseCost ?? 0) + (ps?.gridCost ?? 0)).toFixed(2),
+        shares: String(cur),
+        price: cur > 0 ? (curCost / cur).toFixed(3) : '',
       }
     }
     setCalTargets(init)
@@ -890,7 +892,7 @@ export default function LedgerPage() {
             >
               <Database size={12} /> 补拉今日全部 1m
             </button>
-            <button className="btn h-7" onClick={openCalibrate} title="按券商 App 实际持仓份数 / 成本金额一键校准">
+            <button className="btn h-7" onClick={openCalibrate} title="按券商 App 实际持仓份数 / 成本单价一键校准">
               <Pencil size={12} /> 校准持仓
             </button>
             <button
@@ -978,9 +980,9 @@ export default function LedgerPage() {
                 <button
                   className="btn h-6 px-2 text-[10.5px]"
                   onClick={openCalibrate}
-                  title="手动设置每只 ETF 的真实持仓份数与持仓成本金额"
+                  title="手动设置每只 ETF 的真实持仓份数与成本单价（总成本自动计算）"
                 >
-                  <Pencil size={11} /> 设置持仓（份数 / 金额）
+                  <Pencil size={11} /> 设置持仓（份数 / 成本价）
                 </button>
               </div>
             }
@@ -1780,12 +1782,12 @@ export default function LedgerPage() {
         )}
       </Modal>
 
-      {/* ===== 校准真实持仓（份数 + 成本金额） ===== */}
+      {/* ===== 校准真实持仓（份数 + 成本单价） ===== */}
       <Modal
         open={calOpen}
         onClose={() => setCalOpen(false)}
-        title="校准真实持仓（份数 / 成本金额）"
-        width={760}
+        title="校准真实持仓（份数 / 成本单价）"
+        width={860}
         footer={
           <>
             <button className="btn" onClick={() => setCalOpen(false)}>
@@ -1798,9 +1800,13 @@ export default function LedgerPage() {
                 for (const [c, v] of Object.entries(calTargets)) {
                   const t: { shares?: number; cost?: number } = {}
                   const sh = Number(v?.shares)
-                  if (v?.shares !== '' && Number.isFinite(sh) && sh >= 0) t.shares = Math.max(0, Math.round(sh))
-                  const co = Number(v?.cost)
-                  if (v?.cost !== '' && Number.isFinite(co) && co >= 0) t.cost = round2(co)
+                  const hasSh = v?.shares !== '' && Number.isFinite(sh) && sh >= 0
+                  if (hasSh) t.shares = Math.max(0, Math.round(sh))
+                  const px = Number(v?.price)
+                  // 总成本 = 成本单价 × 真实份数，自动计算（份数为空时沿用账上份数）
+                  if (v?.price !== '' && Number.isFinite(px) && px >= 0 && hasSh) {
+                    t.cost = round2(px * t.shares!)
+                  }
                   if (t.shares !== undefined || t.cost !== undefined) targets[c] = t
                 }
                 const r = calibrateHoldings(targets)
@@ -1817,21 +1823,22 @@ export default function LedgerPage() {
           className="rounded-[7px] p-2.5 mb-3 text-[11px] muted leading-relaxed"
           style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
         >
-          直接按券商 App 填「真实总份数」和「真实持仓成本金额」：
-          <b style={{ color: 'var(--text)' }}>份数差异</b>会生成一笔底仓校准流水（不生成高抛待回补）；
-          <b style={{ color: 'var(--text)' }}>金额差异</b>记为该标的持仓成本校准（只影响持仓成本 / 浮盈，不改份数、共用池与已实现利润）。
-          市值 = 真实份数 × 实时现价，自动计算。
+          直接按券商 App 填「真实总份数」和「真实成本单价（元/份）」：
+          <b style={{ color: 'var(--text)' }}>总成本 = 单价 × 份数</b>自动算，
+          <b style={{ color: 'var(--text)' }}>差额盈利 =（现价 − 成本单价）× 份数</b>自动显示。
+          份数差异会生成一笔底仓校准流水（不生成高抛待回补）；成本差异记为该标的持仓成本校准（只影响持仓成本 / 浮盈，不改份数、共用池与已实现利润）。
         </div>
         <div className="overflow-auto">
           <table className="grid-table">
             <thead>
               <tr>
                 <th>标的</th>
+                <th>现价</th>
                 <th>账上份数</th>
                 <th>真实份数</th>
-                <th>账上成本</th>
-                <th>真实成本金额（元）</th>
-                <th>将调整</th>
+                <th>真实成本单价（元/份）</th>
+                <th>总成本（自动）</th>
+                <th>将调整 / 差额盈利</th>
               </tr>
             </thead>
             <tbody>
@@ -1839,19 +1846,32 @@ export default function LedgerPage() {
                 const cur = openSharesMap[e.code] ?? 0
                 const ps = matched.positionsByCode[e.code]
                 const curCost = round2((ps?.baseCost ?? 0) + (ps?.gridCost ?? 0))
-                const v = calTargets[e.code] ?? { shares: String(cur), cost: curCost.toFixed(2) }
-                const targetSh = Number(v.shares)
-                const diff = v.shares !== '' && Number.isFinite(targetSh) ? Math.round(targetSh) - cur : 0
-                const targetCost = Number(v.cost)
-                const costDiff =
-                  v.cost !== '' && Number.isFinite(targetCost) ? round2(targetCost - curCost) : 0
+                const curAvg = cur > 0 ? curCost / cur : 0
+                const v = calTargets[e.code] ?? { shares: String(cur), price: cur > 0 ? curAvg.toFixed(3) : '' }
+                const pxNow = e.meta.refPrice ?? 0
+                const shNum = Number(v.shares)
+                const tSh =
+                  v.shares !== '' && Number.isFinite(shNum) ? Math.max(0, Math.round(shNum)) : undefined
+                const diff = tSh !== undefined ? tSh - cur : 0
+                const pxNum = Number(v.price)
+                const validPx = v.price !== '' && Number.isFinite(pxNum) && pxNum >= 0
+                const tCost = validPx && tSh !== undefined ? round2(pxNum * tSh) : NaN
+                const costDiff = Number.isFinite(tCost) ? round2(tCost - curCost) : 0
+                const perDiff = validPx && pxNow > 0 ? pxNow - pxNum : NaN
+                const pnlTarget = validPx && tSh !== undefined ? round2((pxNow - pxNum) * tSh) : NaN
                 return (
                   <tr key={e.code}>
                     <td>
                       <span className="mono">{e.code}</span>{' '}
                       <span className="muted text-[11px]">{e.meta.shortName}</span>
                     </td>
-                    <td className="num">{cur.toLocaleString()}</td>
+                    <td className="num">{pxNow > 0 ? pxNow.toFixed(3) : '—'}</td>
+                    <td className="num">
+                      {cur.toLocaleString()}
+                      <div className="text-[9.5px] muted">
+                        账上均价 {cur > 0 ? curAvg.toFixed(3) : '—'}
+                      </div>
+                    </td>
                     <td>
                       <input
                         type="number"
@@ -1864,18 +1884,24 @@ export default function LedgerPage() {
                         }
                       />
                     </td>
-                    <td className="num">¥{money(curCost, 2)}</td>
                     <td>
                       <input
                         type="number"
                         className="input h-[24px] px-1 w-[110px] text-[11px] num text-right"
-                        step={100}
+                        step={0.001}
                         min={0}
-                        value={v.cost}
+                        placeholder="0.000"
+                        value={v.price}
                         onChange={(ev) =>
-                          setCalTargets({ ...calTargets, [e.code]: { ...v, cost: ev.target.value } })
+                          setCalTargets({ ...calTargets, [e.code]: { ...v, price: ev.target.value } })
                         }
                       />
+                    </td>
+                    <td className="num">
+                      {Number.isFinite(tCost) ? `¥${money(tCost, 2)}` : <span className="muted">—</span>}
+                      <div className="text-[9.5px] muted">
+                        {Number.isFinite(tCost) && tSh ? `${tSh.toLocaleString()} 份 × ${pxNum.toFixed(3)}` : '填单价自动算'}
+                      </div>
                     </td>
                     <td className="num text-[10.5px]">
                       <span
@@ -1891,9 +1917,28 @@ export default function LedgerPage() {
                           color: Math.abs(costDiff) < 0.005 ? 'var(--muted)' : 'var(--warn)',
                         }}
                       >
-                        {Math.abs(costDiff) < 0.005
-                          ? '成本不变'
-                          : `成本 ${costDiff > 0 ? '+' : '−'}¥${money(Math.abs(costDiff), 2)}`}
+                        {!Number.isFinite(tCost)
+                          ? '成本未改'
+                          : Math.abs(costDiff) < 0.005
+                            ? '成本不变'
+                            : `成本 ${costDiff > 0 ? '+' : '−'}¥${money(Math.abs(costDiff), 2)}`}
+                      </span>
+                      <br />
+                      <span
+                        style={{
+                          color: !Number.isFinite(pnlTarget)
+                            ? 'var(--muted)'
+                            : pnlTarget >= 0
+                              ? 'var(--up)'
+                              : 'var(--down)',
+                        }}
+                        title="（现价 − 成本单价）× 真实份数"
+                      >
+                        {Number.isFinite(pnlTarget)
+                          ? `差额盈利 ${pnlTarget >= 0 ? '+' : '−'}¥${money(Math.abs(pnlTarget), 2)}（每份 ${
+                              perDiff >= 0 ? '+' : '−'
+                            }${Math.abs(perDiff).toFixed(3)}）`
+                          : '差额盈利 —'}
                       </span>
                     </td>
                   </tr>
@@ -1901,7 +1946,7 @@ export default function LedgerPage() {
               })}
               {!livePortfolio.etfs.length && (
                 <tr>
-                  <td colSpan={6} className="text-center muted py-4">
+                  <td colSpan={7} className="text-center muted py-4">
                     没有已启用的标的
                   </td>
                 </tr>

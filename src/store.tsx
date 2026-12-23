@@ -1051,11 +1051,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (did) {
-          notes.push(
-            `${code} ${curShares.toLocaleString()}→${wantShares.toLocaleString()}份${
-              wantCost !== undefined ? ` / 成本 ¥${wantCost.toFixed(2)}` : ''
-            }`,
-          )
+          const shPart =
+            diff !== 0 ? `${curShares.toLocaleString()}→${wantShares.toLocaleString()}份` : '份数不变'
+          const costPart = wantCost !== undefined ? `成本 ¥${wantCost.toFixed(2)}` : ''
+          notes.push(`${code} ${[shPart, costPart].filter(Boolean).join(' / ')}`)
         }
       }
 
@@ -1074,7 +1073,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         count,
         message: count
           ? `已校准 ${count} 项：${notes.join('；')}`
-          : '份数与成本金额都与账上一致，无需校准',
+          : '份数与成本单价都与账上一致，无需校准',
       }
     },
     [trades, strategy, livePortfolio],
