@@ -101,6 +101,7 @@ function normalizeTrades(arr: unknown[]): Trade[] {
         time: typeof x.time === 'string' && Number.isFinite(Date.parse(x.time)) ? x.time : new Date().toISOString(),
         note: typeof x.note === 'string' ? x.note : undefined,
         source: (x.source ?? 'manual') as TradeSource,
+        ...(x.gridNet === 'small' || x.gridNet === 'large' ? { gridNet: x.gridNet as 'small' | 'large' } : {}),
       }
     })
     .filter((t) => t.code && t.price > 0 && t.shares > 0)
@@ -150,4 +151,6 @@ export function applyBackup(b: WorkspaceBackup): void {
   if (b.quotes) write(KEYS.quotes, b.quotes)
   // 标记已由新账本接管，防止旧迁移逻辑重复处理
   localStorage.setItem('etf-grid-lab:ledger-version', '2')
+  // 强制启动对账：按导入流水的最后一笔成交价回算小网/大网最新基准
+  localStorage.removeItem('etf-grid-lab:latest-base-version')
 }

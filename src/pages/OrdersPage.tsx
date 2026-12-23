@@ -58,9 +58,9 @@ export default function OrdersPage() {
   }
 
   const meta = active.meta
-  // 小网 / 大网各自独立的当前基准价（现价只用于市值与底仓折算）
-  const smallBase = active.smallBasePrice
-  const largeBase = active.largeBasePrice
+  // 小网 / 大网各自独立的最新基准价（现价只用于市值与底仓折算；初始基准永不变）
+  const smallBase = active.smallLatestBasePrice
+  const largeBase = active.largeLatestBasePrice
   const curPrice = meta.refPrice
   const capBase = strategy.capitalMode === 'shared' ? pool.poolTotal : active.cashAmount
   const grids = net === 'small' ? active.smallGrids : active.largeGrids
@@ -236,7 +236,7 @@ export default function OrdersPage() {
       {/* 汇总条 */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5">
         {[
-          { l: '小网基准 / 大网基准', v: `${smallBase.toFixed(3)} / ${largeBase.toFixed(3)}`, c: 'var(--text)' },
+          { l: '小网最新基准 / 大网最新基准', v: `${smallBase.toFixed(3)} / ${largeBase.toFixed(3)}（初始 ${active.initialBasePrice.toFixed(3)}）`, c: 'var(--text)' },
           {
             l: '小网区间',
             v: `${smallLower.toFixed(3)} ~ ${smallUpper.toFixed(3)}`,

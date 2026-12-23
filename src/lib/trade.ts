@@ -133,7 +133,7 @@ function resolveAutoBuyNet(
       ...comp.smallGrids.filter((l) => l.shares > 0).map((l) => ({ net: 'small' as const, price: l.buyPrice })),
       ...comp.largeGrids.filter((l) => l.shares > 0).map((l) => ({ net: 'large' as const, price: l.buyPrice })),
     ]
-    const anchorRef = Math.max(comp.smallBasePrice || 0, comp.largeBasePrice || 0, comp.basePrice || 0)
+    const anchorRef = Math.max(comp.smallLatestBasePrice || 0, comp.largeLatestBasePrice || 0, comp.basePrice || 0)
     const tol = Math.max(0.0015, anchorRef * 0.004)
     let best: { net: 'small' | 'large'; price: number; diff: number } | null = null
     for (const lv of levels) {

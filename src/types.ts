@@ -138,15 +138,18 @@ export interface EtfPlan {
   maxPoolShare: number
   /** 是否启用 */
   enabled: boolean
-  /** 策略启用/建档时锁定的参考价（旧字段，兼容存档；与 initialBasePrice 同义） */
+  /** 旧字段：兼容存档；与 initialBasePrice 同义 */
   startPrice?: number
-  /** 初始建仓参考价：建档/启用时锁定，永不改动 */
+  /** 初始基准价（建档/启用底仓时锁定）：永不随成交或行情改动，用于锚定策略区间与底仓成本 */
   initialBasePrice?: number
-  /** 小网当前基准价（成交后自动重置为成交价，或手动微调） */
+  /** 旧字段：兼容存档（= smallLatestBasePrice / largeLatestBasePrice） */
   smallBasePrice?: number
-  /** 大网当前基准价（成交后自动重置为成交价，或手动微调） */
   largeBasePrice?: number
-  /** 成交后自动把对应网的基准价更新为本次成交价（默认 true，与券商「成交即重置基准」一致） */
+  /** 小网最新基准价：初始=initialBasePrice；小网成交后=该笔成交价；改/删流水按剩余流水最新成交价回算 */
+  smallLatestBasePrice?: number
+  /** 大网最新基准价：初始=initialBasePrice；大网成交后=该笔成交价；改/删流水按剩余流水最新成交价回算 */
+  largeLatestBasePrice?: number
+  /** 成交后自动把对应网的最新基准价更新为本次成交价（默认 true，与券商「成交即重置基准」一致） */
   autoResetBase?: boolean
   /** 实盘运行中的微调覆盖（不改历史流水；为空/缺省时按智能推荐） */
   live?: LiveStrategy
@@ -452,14 +455,20 @@ export interface EtfComputation {
   /** 生效的小网步长 / 格数 */
   smallStep: number
   smallCount: number
-  /** 兼容字段：= smallBasePrice（旧逻辑只认单一基准的调用方） */
+  /** 兼容字段：= smallLatestBasePrice（旧逻辑只认单一基准的调用方） */
   basePrice: number
-  /** 初始建仓参考价（永不改动） */
+  /** 初始基准价（永不改动） */
   initialBasePrice: number
-  /** 小网当前基准价（小网触发价/小网水平虚线由它派生） */
-  smallBasePrice: number
-  /** 大网当前基准价（大网触发价/大网水平虚线由它派生） */
-  largeBasePrice: number
+  /** 小网最新基准价（小网触发价/小网水平虚线由它派生） */
+  smallLatestBasePrice: number
+  /** 大网最新基准价（大网触发价/大网水平虚线由它派生） */
+  largeLatestBasePrice: number
+  /** 小网下一次买入触发价 / 该格止盈卖出触发价 */
+  smallNextBuy: number
+  smallNextSell: number
+  /** 大网下一次买入触发价 / 该格止盈卖出触发价 */
+  largeNextBuy: number
+  largeNextSell: number
   /** 是否偏离初始基准（小网/大网任一被成交重置或手动微调） */
   basePriceAdjusted: boolean
   /** 小网 / 大网基准是否已相对初始值发生变化 */

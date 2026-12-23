@@ -47,8 +47,8 @@ const SOURCE_LABEL: Record<string, string> = {
 }
 
 interface LiveDraft {
-  smallBasePrice: number
-  largeBasePrice: number
+  smallLatestBasePrice: number
+  largeLatestBasePrice: number
   autoResetBase: boolean
   smallStepPct: number
   smallCount: number
@@ -65,6 +65,24 @@ interface LiveDraft {
 const num = (v: number) => v.toLocaleString('zh-CN')
 const round2h = (v: number) => Math.round(v * 100) / 100
 const round3h = (v: number) => roundTick(v)
+
+/** 微调弹窗草稿预览：由草稿最新基准推导下一次买入 / 该格止盈卖出触发价（与引擎同公式） */
+function previewNext(
+  base: number,
+  net: 'small' | 'large',
+  step: number,
+  comp: number,
+): { buy: number; sell: number } {
+  const b = Math.max(0.001, base || 0)
+  const s = Math.max(0.0005, step || 0)
+  const c = Math.max(0, Math.min(0.05, comp || 0))
+  const buy0 = roundTick(net === 'small' ? b * (1 - s) : b - b * s)
+  const sell0 = roundTick(net === 'small' ? buy0 / (1 - s) : buy0 + b * s)
+  return {
+    buy: c > 0 ? roundTick(buy0 * (1 - c)) : buy0,
+    sell: c > 0 ? roundTick(sell0 * (1 + c)) : sell0,
+  }
+}
 const toLocalInput = (iso: string) => {
   const d = new Date(iso)
   if (isNaN(d.getTime())) return ''
@@ -115,8 +133,8 @@ export default function LedgerPage() {
   })
   const [liveOpen, setLiveOpen] = useState(false)
   const [liveDraft, setLiveDraft] = useState<LiveDraft>({
-    smallBasePrice: 1,
-    largeBasePrice: 1,
+    smallLatestBasePrice: 1,
+    largeLatestBasePrice: 1,
     autoResetBase: true,
     smallStepPct: 2,
     smallCount: 8,
@@ -269,7 +287,7 @@ export default function LedgerPage() {
   const compRange = (comp: NonNullable<typeof active>, net: 'small' | 'large') => {
     const down = (net === 'small' ? comp.smallGrids : comp.largeGrids).filter((g) => g.shares > 0)
     const ups = (net === 'small' ? comp.smallUpGrids : comp.largeUpGrids).filter((g) => g.shares > 0)
-    const base = net === 'small' ? comp.smallBasePrice : comp.largeBasePrice
+    const base = net === 'small' ? comp.smallLatestBasePrice : comp.largeLatestBasePrice
     const low = down.length ? Math.min(...down.map((g) => g.buyPrice)) : base
     const upHigh = ups.length ? Math.max(...ups.map((g) => g.sellPrice)) : 0
     const high = Math.max(roundTick(base * 1.25), upHigh)
@@ -279,12 +297,12 @@ export default function LedgerPage() {
   const setDraftSmallBase = (v: number) => {
     setLiveDraft((d) => ({
       ...d,
-      smallBasePrice: Math.max(0.001, Number.isFinite(v) ? v : d.smallBasePrice),
+      smallLatestBasePrice: Math.max(0.001, Number.isFinite(v) ? v : d.smallLatestBasePrice),
     }))
   }
   const setDraftLargeBase = (v: number) => {
     setLiveDraft((d) => {
-      const base = Math.max(0.001, Number.isFinite(v) ? v : d.largeBasePrice)
+      const base = Math.max(0.001, Number.isFinite(v) ? v : d.largeLatestBasePrice)
       if (d.largeUnit === 'pct') {
         return { ...d, largeBasePrice: base, largeDiff: round3h((base * d.largeStepPct) / 100) }
       }
@@ -311,13 +329,13 @@ export default function LedgerPage() {
     if (!plan) return
     const live = plan.live
     const usingAbs = live?.largeDiff != null && live.largeDiff > 0
-    const smallBase = target.smallBasePrice
-    const largeBase = target.largeBasePrice
+    const smallBase = target.smallLatestBasePrice
+    const largeBase = target.largeLatestBasePrice
     const pctV = round2h(target.largeStep * 100)
     setLiveEditCode(target.code)
     setLiveDraft({
-      smallBasePrice: smallBase,
-      largeBasePrice: largeBase,
+      smallLatestBasePrice: smallBase,
+      largeLatestBasePrice: largeBase,
       autoResetBase: plan.autoResetBase !== false,
       smallStepPct: round2h(target.smallStep * 100),
       smallCount: target.smallCount,
@@ -336,11 +354,21 @@ export default function LedgerPage() {
   const editComp = (liveEditCode ? livePortfolio.etfs.find((e) => e.code === liveEditCode) : undefined) || active
   const editPlan = editComp ? strategy.plans.find((p) => p.code === editComp.code) : undefined
   const editBaseAvg = editComp ? baseAvgOf(editComp.code) : 0
+  const draftCompRatio = liveDraft.turnCompOn
+    ? Math.min(0.05, Math.max(0.0001, liveDraft.turnCompPct / 100))
+    : 0
+  const draftSmallStep = Math.min(0.15, Math.max(0.0005, liveDraft.smallStepPct / 100))
+  const draftSmallNext = previewNext(liveDraft.smallLatestBasePrice, 'small', draftSmallStep, draftCompRatio)
+  const draftLargeStep =
+    liveDraft.largeUnit === 'abs'
+      ? Math.min(0.5, Math.max(0.0005, liveDraft.largeDiff / Math.max(0.001, liveDraft.largeLatestBasePrice)))
+      : Math.min(0.5, Math.max(0.0005, liveDraft.largeStepPct / 100))
+  const draftLargeNext = previewNext(liveDraft.largeLatestBasePrice, 'large', draftLargeStep, draftCompRatio)
 
   const saveLiveEdit = () => {
     if (!editComp) return
-    const smallBase = Math.max(0.001, liveDraft.smallBasePrice || editComp.smallBasePrice)
-    const largeBase = Math.max(0.001, liveDraft.largeBasePrice || editComp.largeBasePrice)
+    const smallBase = Math.max(0.001, liveDraft.smallLatestBasePrice || editComp.smallLatestBasePrice)
+    const largeBase = Math.max(0.001, liveDraft.largeLatestBasePrice || editComp.largeLatestBasePrice)
     const smallStep = Math.min(0.15, Math.max(0.0005, liveDraft.smallStepPct / 100))
     const smallCount = Math.min(20, Math.max(1, Math.round(liveDraft.smallCount)))
     const smallShares = Math.max(100, Math.round(liveDraft.smallShares / 100) * 100)
@@ -365,22 +393,22 @@ export default function LedgerPage() {
       turnComp: Number(turnComp.toFixed(4)),
     }
     const summary =
-      `实盘微调：小网基准 ${smallBase.toFixed(3)}、大网基准 ${largeBase.toFixed(3)}（成交后自动重置${liveDraft.autoResetBase ? '开' : '关'}）；` +
+      `实盘微调：小网最新基准 ${smallBase.toFixed(3)}、大网最新基准 ${largeBase.toFixed(3)}（成交后自动更新${liveDraft.autoResetBase ? '开' : '关'}）；` +
       `小网 ${(smallStep * 100).toFixed(2)}%×${smallCount}格/${smallShares.toLocaleString()}份；` +
       `大网 ${(largeStep * 100).toFixed(2)}%（约${roundTick(largeStep * largeBase).toFixed(3)}元）×${largeCount}格/${largeShares.toLocaleString()}份；` +
       `拐点补偿${liveDraft.turnCompOn ? ` ${(turnComp * 100).toFixed(2)}%` : '关'}（历史流水不变）`
     setLiveStrategy(editComp.code, live, summary, {
-      smallBasePrice: roundTick(smallBase),
-      largeBasePrice: roundTick(largeBase),
+      smallLatestBasePrice: roundTick(smallBase),
+      largeLatestBasePrice: roundTick(largeBase),
       autoResetBase: liveDraft.autoResetBase,
     })
     setLiveOpen(false)
-    toast.show('已保存实盘微调：历史流水未改动，小网/大网各自基准与后续触发线已同步锁定')
+    toast.show('已保存实盘微调：历史流水未改动，小网/大网最新基准与后续触发线已同步锁定')
   }
 
   const formComp = livePortfolio.etfs.find((e) => e.code === form.code)
-  const formBasePrice = formComp?.smallBasePrice ?? ETF_MAP[form.code]?.refPrice ?? 0
-  const formBasePriceLarge = formComp?.largeBasePrice ?? formBasePrice
+  const formBasePrice = formComp?.smallLatestBasePrice ?? ETF_MAP[form.code]?.refPrice ?? 0
+  const formBasePriceLarge = formComp?.largeLatestBasePrice ?? formBasePrice
   const basePriceMismatch =
     Math.abs((form.price || 0) - formBasePrice) > 1e-4 || Math.abs((form.price || 0) - formBasePriceLarge) > 1e-4
   const formPlan = strategy.plans.find((p) => p.code === form.code)
@@ -479,7 +507,7 @@ export default function LedgerPage() {
                   <div className="px-3.5 py-2 flex items-center gap-x-2.5 gap-y-1.5 flex-wrap">
                     <span
                       className="inline-flex items-center shrink-0"
-                      title={`双基准已锁定：小网 ${comp.smallBasePrice.toFixed(3)} · 大网 ${comp.largeBasePrice.toFixed(3)}；不随 30 秒实时快照 / 1m K 线同步变动；仅成交后自动重置或「微调」保存时改写`}
+                      title={`两层基准已锁定：初始基准 ${comp.initialBasePrice.toFixed(3)}（永不变）· 小网最新 ${comp.smallLatestBasePrice.toFixed(3)} · 大网最新 ${comp.largeLatestBasePrice.toFixed(3)}；不随 30 秒实时快照 / 未成交 1m K 线变动；仅对应网成交后回算、改/删流水回算或「微调」保存时改写`}
                       aria-label="基准已锁定"
                     >
                       <Lock size={12} style={{ color: comp.basePriceLocked ? 'var(--base)' : 'var(--muted)' }} />
@@ -502,12 +530,31 @@ export default function LedgerPage() {
                         拐点补偿 {(comp.turnComp * 100).toFixed(2)}%
                       </Badge>
                     )}
-                    <span className="text-[11.5px] num leading-relaxed" style={{ color: 'var(--text)' }}>
-                      小网基准{' '}
-                      <b style={{ color: 'var(--small)' }}>{comp.smallBasePrice.toFixed(3)}</b>（
-                      {pct(comp.smallStep, 2)}×{comp.smallCount}） · 大网基准{' '}
-                      <b style={{ color: 'var(--large)' }}>{comp.largeBasePrice.toFixed(3)}</b>（
-                      {pct(comp.largeStep, 2)}×{comp.largeCount}） · 底仓 <b>{num(comp.baseShares)}份</b>
+                    <span
+                      className="text-[11.5px] num leading-relaxed flex items-center gap-x-2.5 gap-y-0.5 flex-wrap"
+                      style={{ color: 'var(--text)' }}
+                    >
+                      <span style={{ color: 'var(--muted)' }}>初始基准 {comp.initialBasePrice.toFixed(3)}</span>
+                      <span>
+                        小网最新基准{' '}
+                        <b style={{ color: 'var(--small)' }}>{comp.smallLatestBasePrice.toFixed(3)}</b>
+                        <span className="muted"> → 下次买 </span>
+                        <b style={{ color: 'var(--small)' }}>{comp.smallNextBuy.toFixed(3)}</b>
+                        <span className="muted"> / 下次卖 </span>
+                        <b style={{ color: 'var(--small)' }}>{comp.smallNextSell.toFixed(3)}</b>
+                      </span>
+                      <span>
+                        大网最新基准{' '}
+                        <b style={{ color: 'var(--large)' }}>{comp.largeLatestBasePrice.toFixed(3)}</b>
+                        <span className="muted"> → 下次买 </span>
+                        <b style={{ color: 'var(--large)' }}>{comp.largeNextBuy.toFixed(3)}</b>
+                        <span className="muted"> / 下次卖 </span>
+                        <b style={{ color: 'var(--large)' }}>{comp.largeNextSell.toFixed(3)}</b>
+                      </span>
+                      <span className="muted">
+                        底仓 {num(comp.baseShares)}份 · 小网 {pct(comp.smallStep, 2)}×{comp.smallCount} · 大网{' '}
+                        {pct(comp.largeStep, 2)}×{comp.largeCount}
+                      </span>
                     </span>
                     <div className="ml-auto flex items-center gap-1 shrink-0">
                       {logs.length > 0 && (
@@ -545,13 +592,13 @@ export default function LedgerPage() {
                           className="rounded-[9px] px-3 py-2.5"
                           style={{ background: 'var(--card)', border: '1.5px solid var(--base)' }}
                         >
-                          <div className="text-[10.5px] muted">小网基准价 / 大网基准价</div>
+                          <div className="text-[10.5px] muted">小网最新基准 / 大网最新基准</div>
                           <div className="flex items-baseline gap-3 flex-wrap mt-0.5 leading-tight">
                             <span className="text-[19px] font-bold num" style={{ color: 'var(--small)' }}>
-                              {comp.smallBasePrice.toFixed(3)}
+                              {comp.smallLatestBasePrice.toFixed(3)}
                             </span>
                             <span className="text-[19px] font-bold num" style={{ color: 'var(--large)' }}>
-                              {comp.largeBasePrice.toFixed(3)}
+                              {comp.largeLatestBasePrice.toFixed(3)}
                             </span>
                             <span className="text-[10px] muted">
                               小网 / 大网{' '}
@@ -564,7 +611,26 @@ export default function LedgerPage() {
                                   : '均为初始值'}
                             </span>
                           </div>
-                          <div className="text-[10.5px] muted mt-1 leading-relaxed num">
+                          <div className="text-[10.5px] num mt-1.5 leading-relaxed space-y-0.5">
+                            <div style={{ color: 'var(--muted)' }}>
+                              初始基准 {comp.initialBasePrice.toFixed(3)}（固定参考 · 永不变）
+                            </div>
+                            <div>
+                              小网最新基准 <b style={{ color: 'var(--small)' }}>{comp.smallLatestBasePrice.toFixed(3)}</b>
+                              <span className="muted"> → 下次买 </span>
+                              <b style={{ color: 'var(--small)' }}>{comp.smallNextBuy.toFixed(3)}</b>
+                              <span className="muted"> / 下次卖 </span>
+                              <b style={{ color: 'var(--small)' }}>{comp.smallNextSell.toFixed(3)}</b>
+                            </div>
+                            <div>
+                              大网最新基准 <b style={{ color: 'var(--large)' }}>{comp.largeLatestBasePrice.toFixed(3)}</b>
+                              <span className="muted"> → 下次买 </span>
+                              <b style={{ color: 'var(--large)' }}>{comp.largeNextBuy.toFixed(3)}</b>
+                              <span className="muted"> / 下次卖 </span>
+                              <b style={{ color: 'var(--large)' }}>{comp.largeNextSell.toFixed(3)}</b>
+                            </div>
+                          </div>
+                          <div className="text-[10.5px] muted mt-1.5 leading-relaxed num">
                             <span className="inline-flex items-center gap-1" style={{ color: 'var(--base)' }}>
                               <Lock size={10} />
                               {comp.smallBaseAdjusted || comp.largeBaseAdjusted
@@ -572,8 +638,8 @@ export default function LedgerPage() {
                                 : '初始锁定 · 不随行情变动'}
                             </span>
                             <br />
-                            初始基准 {comp.initialBasePrice.toFixed(3)} · 成交后自动重置
-                            {plan?.autoResetBase === false ? '关（固定锚点）' : '开'} · 现价 {comp.meta.refPrice.toFixed(3)}
+                            成交后自动更新{plan?.autoResetBase === false ? '关（固定锚点）' : '开'} · 现价{' '}
+                            {comp.meta.refPrice.toFixed(3)}（行情只影响市值/浮盈/破网，不改基准）
                           </div>
                         </div>
 
@@ -605,6 +671,9 @@ export default function LedgerPage() {
                             <br />
                             区间 {smRange.low.toFixed(3)} ~ {smRange.high.toFixed(3)}
                             {comp.turnComp > 0 ? '（补偿后）' : ''}
+                            <br />
+                            下次买 <b style={{ color: 'var(--small)' }}>{comp.smallNextBuy.toFixed(3)}</b> / 下次卖{' '}
+                            <b style={{ color: 'var(--small)' }}>{comp.smallNextSell.toFixed(3)}</b>
                           </div>
                         </div>
 
@@ -614,13 +683,16 @@ export default function LedgerPage() {
                         >
                           <div className="text-[10.5px] muted">大网规则（等差）</div>
                           <div className="text-[15px] font-bold num leading-tight mt-0.5" style={{ color: 'var(--large)' }}>
-                            {pct(comp.largeStep, 2)}（{roundTick(comp.largeStep * comp.largeBasePrice).toFixed(3)} 元）× {comp.largeCount} 格
+                            {pct(comp.largeStep, 2)}（{roundTick(comp.largeStep * comp.largeLatestBasePrice).toFixed(3)} 元）× {comp.largeCount} 格
                           </div>
                           <div className="text-[10.5px] muted mt-1 leading-relaxed num">
                             每笔固定 <b style={{ color: 'var(--text)' }}>{num(comp.largeShares)} 份</b>
                             <br />
                             区间 {lgRange.low.toFixed(3)} ~ {lgRange.high.toFixed(3)}
                             {comp.turnComp > 0 ? '（补偿后）' : ''}
+                            <br />
+                            下次买 <b style={{ color: 'var(--large)' }}>{comp.largeNextBuy.toFixed(3)}</b> / 下次卖{' '}
+                            <b style={{ color: 'var(--large)' }}>{comp.largeNextSell.toFixed(3)}</b>
                           </div>
                         </div>
                       </div>
@@ -1056,7 +1128,7 @@ export default function LedgerPage() {
                           )
                             return
                           clearTrades()
-                          toast.show(`已清空全部 ${trades.length} 笔交易流水`)
+                          toast.show(`已清空全部 ${trades.length} 笔交易流水，小网/大网最新基准已回到初始基准`)
                         }}
                       >
                         <Trash2 size={12} /> 清空全部流水
@@ -1171,7 +1243,7 @@ export default function LedgerPage() {
                       <button className="btn btn-ghost h-5 px-1" onClick={() => openEdit(t)} title="修改成交价/份数/手续费/时间（自动记账误判可改）">
                         <Pencil size={11} className="muted" />
                       </button>
-                      <button className="btn btn-ghost h-5 px-1" onClick={() => deleteTrade(t.id)} title="删除这笔流水">
+                      <button className="btn btn-ghost h-5 px-1" onClick={() => toast.show(deleteTrade(t.id))} title="删除这笔流水（自动回算最新基准）">
                         <X size={11} className="muted" />
                       </button>
                     </div>
@@ -1409,7 +1481,7 @@ export default function LedgerPage() {
               onClick={() => {
                 if (!form.code || !form.price || !form.shares) return
                 const curBase =
-                  livePortfolio.etfs.find((e) => e.code === form.code)?.smallBasePrice ??
+                  livePortfolio.etfs.find((e) => e.code === form.code)?.smallLatestBasePrice ??
                   ETF_MAP[form.code]?.refPrice ??
                   0
                 const doSync =
@@ -1431,7 +1503,7 @@ export default function LedgerPage() {
                 setOpen(false)
                 toast.show(
                   doSync
-                    ? `${impact}；并同步小网/大网基准价 → ${form.price.toFixed(3)}`
+                    ? `${impact}；并同步小网/大网最新基准 → ${form.price.toFixed(3)}`
                     : impact,
                 )
               }}
@@ -1525,12 +1597,12 @@ export default function LedgerPage() {
                 style={{ accentColor: 'var(--base)', marginTop: 2 }}
               />
               <span>
-                顺便将本次实际成交价（<b className="num">{form.price.toFixed(3)} 元</b>）同步更新并锁定为小网 / 大网基准价
+                顺便将本次实际成交价（<b className="num">{form.price.toFixed(3)} 元</b>）同步更新并锁定为小网 / 大网最新基准价
               </span>
             </label>
             <div className="text-[10px] muted mt-1 pl-[22px] leading-relaxed">
-              当前小网基准 <span className="num">{formBasePrice.toFixed(3)}</span> · 大网基准{' '}
-              <span className="num">{formBasePriceLarge.toFixed(3)}</span>；同步只改小网/大网当前基准与后续触发线（初始基准永不变），不改已录入流水。
+              当前小网最新基准 <span className="num">{formBasePrice.toFixed(3)}</span> · 大网最新基准{' '}
+              <span className="num">{formBasePriceLarge.toFixed(3)}</span>；同步只改小网/大网最新基准与后续触发线（初始基准永不变），不改已录入流水。
             </div>
             {(formPlan?.liveLog?.length ?? 0) > 0 && (
               <button
@@ -1765,10 +1837,11 @@ export default function LedgerPage() {
         >
           <div className="text-[11px] leading-relaxed min-w-0">
             <div className="font-semibold flex items-center gap-1" style={{ color: 'var(--base)' }}>
-              <Lock size={12} /> 双基准已锁定，不随 30 秒实时行情 / 1m 同步变动
+              <Lock size={12} /> 两层基准已锁定，不随 30 秒实时行情 / 未成交 1m 同步变动
             </div>
             <div className="muted text-[10.5px]">
-              小网 / 大网各自独立维护基准价；若旧版本曾被实时价覆盖，可一键把两者对齐为底仓实际成交均价，保存后锁定。
+              <span style={{ color: 'var(--muted)' }}>初始基准 {editComp?.initialBasePrice.toFixed(3) ?? '—'}（固定参考，永不改动）</span>
+              ；小网 / 大网最新基准各自独立，仅在对应网成交、改/删流水回算或本弹窗保存时改写。
             </div>
           </div>
           <button
@@ -1776,7 +1849,7 @@ export default function LedgerPage() {
             disabled={!(editBaseAvg > 0)}
             title={
               editBaseAvg > 0
-                ? `一键把小网/大网基准价对齐到底仓实际成交均价 ${editBaseAvg.toFixed(3)}（点保存后生效）`
+                ? `一键把小网/大网最新基准对齐到底仓实际成交均价 ${editBaseAvg.toFixed(3)}（点保存后生效）`
                 : '还没有底仓成交记录，无法对齐'
             }
             onClick={() => editBaseAvg > 0 && setDraftBothBases(editBaseAvg)}
@@ -1799,32 +1872,52 @@ export default function LedgerPage() {
           style={{ background: 'var(--base-bg)', border: '1px solid rgba(37,99,235,0.35)' }}
         >
           <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
-            <label className="label mb-0">小网基准价 / 大网基准价（元，各自独立）</label>
+            <label className="label mb-0">小网最新基准价 / 大网最新基准价（元，各自独立）</label>
             <button
               className="btn h-6 px-2 text-[10.5px]"
-              title="仅填入草稿：两者同时使用当前现价，点保存后才会改写并锁定"
+              title="仅填入草稿：两者最新基准同时使用当前现价，点保存后才会改写并锁定"
               onClick={() => editComp && setDraftBothBases(editComp.meta.refPrice)}
             >
               两者都用现价 {editComp?.meta.refPrice.toFixed(3) ?? ''}
             </button>
           </div>
+          <div
+            className="rounded-[6px] px-2 py-1.5 mb-2 text-[10.5px] num"
+            style={{ background: 'var(--bg)', color: 'var(--muted)', border: '1px dashed var(--border)' }}
+          >
+            初始基准 {editComp?.initialBasePrice.toFixed(3) ?? '—'}（灰字固定参考，永不随成交/行情改动）
+          </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
               <div className="text-[10.5px] mb-1 font-medium" style={{ color: 'var(--small)' }}>
-                小网基准价
+                小网最新基准价
               </div>
-              <NumberField value={liveDraft.smallBasePrice} step={0.001} onChange={setDraftSmallBase} />
-              <div className="text-[10px] muted mt-1 num">
-                当前 {editComp?.smallBasePrice.toFixed(3) ?? '—'} · 初始 {editComp?.initialBasePrice.toFixed(3) ?? '—'}
+              <NumberField value={liveDraft.smallLatestBasePrice} step={0.001} onChange={setDraftSmallBase} />
+              <div className="text-[10.5px] mt-1 num leading-relaxed">
+                小网最新基准 <b style={{ color: 'var(--small)' }}>{liveDraft.smallLatestBasePrice.toFixed(3)}</b>
+                <span className="muted"> → 下次买 </span>
+                <b style={{ color: 'var(--small)' }}>{draftSmallNext.buy.toFixed(3)}</b>
+                <span className="muted"> / 下次卖 </span>
+                <b style={{ color: 'var(--small)' }}>{draftSmallNext.sell.toFixed(3)}</b>
+              </div>
+              <div className="text-[10px] muted mt-0.5 num">
+                当前 {editComp?.smallLatestBasePrice.toFixed(3) ?? '—'} · 初始 {editComp?.initialBasePrice.toFixed(3) ?? '—'}
               </div>
             </div>
             <div>
               <div className="text-[10.5px] mb-1 font-medium" style={{ color: 'var(--large)' }}>
-                大网基准价
+                大网最新基准价
               </div>
-              <NumberField value={liveDraft.largeBasePrice} step={0.001} onChange={setDraftLargeBase} />
-              <div className="text-[10px] muted mt-1 num">
-                当前 {editComp?.largeBasePrice.toFixed(3) ?? '—'} · 初始 {editComp?.initialBasePrice.toFixed(3) ?? '—'}
+              <NumberField value={liveDraft.largeLatestBasePrice} step={0.001} onChange={setDraftLargeBase} />
+              <div className="text-[10.5px] mt-1 num leading-relaxed">
+                大网最新基准 <b style={{ color: 'var(--large)' }}>{liveDraft.largeLatestBasePrice.toFixed(3)}</b>
+                <span className="muted"> → 下次买 </span>
+                <b style={{ color: 'var(--large)' }}>{draftLargeNext.buy.toFixed(3)}</b>
+                <span className="muted"> / 下次卖 </span>
+                <b style={{ color: 'var(--large)' }}>{draftLargeNext.sell.toFixed(3)}</b>
+              </div>
+              <div className="text-[10px] muted mt-0.5 num">
+                当前 {editComp?.largeLatestBasePrice.toFixed(3) ?? '—'} · 初始 {editComp?.initialBasePrice.toFixed(3) ?? '—'}
               </div>
             </div>
           </div>
@@ -1835,12 +1928,13 @@ export default function LedgerPage() {
             <Toggle
               checked={liveDraft.autoResetBase}
               onChange={(v) => setLiveDraft((d) => ({ ...d, autoResetBase: v }))}
-              label="成交后自动更新该网基准价（默认开启，与券商一致）"
+              label="成交后自动更新该网最新基准价（默认开启，与券商一致）"
             />
           </div>
           <div className="text-[10px] muted mt-1 leading-relaxed">
-            开启后：小网成交只把<b style={{ color: 'var(--small)' }}>小网基准</b>重置为成交价、大网基准不变；大网成交只更新
-            <b style={{ color: 'var(--large)' }}>大网基准</b>。关闭则退回固定锚点模式（只有手动微调才改）。
+            开启后：小网成交只把<b style={{ color: 'var(--small)' }}>小网最新基准</b>更新为成交价、大网最新基准不变；大网成交只更新
+            <b style={{ color: 'var(--large)' }}>大网最新基准</b>。关闭则退回固定锚点模式（只有手动微调才改）。
+            修改或删除流水时，会按剩余流水中对应网最后一笔成交价自动回算最新基准。
           </div>
           <div className="text-[10px] muted mt-1 leading-relaxed num">
             <Lock size={9} className="inline mr-0.5" style={{ color: 'var(--base)' }} />
@@ -1913,7 +2007,7 @@ export default function LedgerPage() {
                     setLiveDraft((d) => ({
                       ...d,
                       largeStepPct: v,
-                      largeDiff: round3h((d.largeBasePrice * v) / 100),
+                      largeDiff: round3h((d.largeLatestBasePrice * v) / 100),
                     }))
                   }
                 />
@@ -1927,7 +2021,7 @@ export default function LedgerPage() {
                     setLiveDraft((d) => ({
                       ...d,
                       largeDiff: v,
-                      largeStepPct: d.largeBasePrice > 0 ? round2h((v / d.largeBasePrice) * 100) : d.largeStepPct,
+                      largeStepPct: d.largeLatestBasePrice > 0 ? round2h((v / d.largeLatestBasePrice) * 100) : d.largeStepPct,
                     }))
                   }
                 />
@@ -2013,7 +2107,7 @@ export default function LedgerPage() {
                 )
                   return
                 restoreLiveStrategy(logCode)
-                toast.show('已恢复为最初推荐值（历史流水未改动）')
+                toast.show('已恢复为最初推荐值：小网/大网最新基准回到初始基准（历史流水未改动）')
               }}
             >
               <RotateCcw size={12} /> 恢复为最初推荐值

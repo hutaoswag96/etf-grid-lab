@@ -442,3 +442,15 @@ GET  /api/pool/:strategyId             -> PoolSnapshot
 | 成交即重置（券商口径） | `src/lib/basePrice.ts` 纯函数 `applyFillBaseReset`：小网成交只把 `smallBasePrice` 重置为本次成交价，大网基准不变；大网成交只改 `largeBasePrice`；自动记账流水带 `gridNet`（高抛卖出 `net=base` 但触发网仍为 small/large），手动录入按账本解析出的网格归属判定；`autoResetBase=false` 退回固定锚点模式。批次内仍用批次开始时网格，批次结束重置后下一批按新基准重排；已持仓批次在 `AutoHeld.sellPrice` / `AutoUpHeld.buyPrice` 锁定各自止盈/买回价，不因重排误用新档位价 |
 | UI | 「实盘运行中策略」横栏显示 `小网基准 X.XXX · 大网基准 Y.YYY`，🔒 锁定提示含双基准，关闭自动重置显示「固定锚点」徽章；展开卡片显示双基准 / 初始基准 / 成交自动重置开关状态；「微调」弹窗拆成小网基准价、大网基准价两个独立输入，保留顶部 `使用底仓实际成交均价（x.xxx）` 一键写双基准，并新增 `成交后自动更新该网基准价（默认开启，与券商一致）` 开关；网格清单/条件单/K 线页同步按各自基准展示 |
 | 价格精度 | `fee.ts` 新增 `roundTick = (p) => Math.round((p + Number.EPSILON) * 1000) / 1000`；`grid.ts` 的小/大网买入价、卖出价、高抛卖出价、回落买回价、拐点补偿后触发价全部改用 `roundTick`，并保证小网卖出价从「已取整的买入价」派生（`roundTick(buyPrice / (1 - step))`），修复旧算法未取整买价直接除导致卖出价偏少 0.001 元的问题；全项目无 `Math.floor(price * 1000)/1000` 向下截断 |
+
+### 初始基准 / 最新基准两层拆分（2026-12-23 二轮）
+
+| 项 | 实现 |
+|---|---|
+| 数据结构 | `EtfPlan` 升级为三层：`initialBasePrice`（初始基准，建档/启用锁定，**永不随成交或行情改动**）、`smallLatestBasePrice`（小网最新基准）、`largeLatestBasePrice`（大网最新基准）；旧 `smallBasePrice / largeBasePrice` 仅存档迁移兼容，加载后清理 |
+| 回算引擎 | `src/lib/basePrice.ts` 改为纯函数 `recomputeLatestBases(plans, ledgerTrades)`：按成交时间升序取每只标的**小网/大网各自最后一笔真实成交价**（`gridNet` 或账本 `allocations.kind='grid'` 判定）；无成交则该网回到 `initialBasePrice`；演示流水（`source='demo'`）不参与；`autoResetBase=false` 固定锚点 |
+| 联动时机 | `addTrade` / `updateTrade` / `deleteTrade` / 1m 自动同步新增成交 / `clearTrades` 全部调用同一回算引擎；删除或改价最近一笔流水立即用剩余流水回算，toast 显示 `小网最新基准 0.425 → 0.450（回到初始基准）` 一类摘要；启动一次性对账（`etf-grid-lab:latest-base-version`）修复旧数据，导入备份后强制对账 |
+| 行情隔离 | 30 秒实时快照、1m/5m 同步、刷新行情只写 `meta.refPrice`；引擎只从持久化三层基准派生触发价，未成交 K 线绝不改基准 |
+| 下次买卖价 | `EtfComputation` 新增 `smallNextBuy/smallNextSell/largeNextBuy/largeNextSell`，直接取当前生效第一档网格（含拐点补偿与 roundTick），缺失时按步长公式兜底；网格清单/条件单/K 线同步使用各自最新基准 |
+| UI | 实盘策略横栏与「微调」弹窗统一展示：`初始基准 X.XXX`（灰字固定参考）→ `小网最新基准 X.XXX → 下次买 X.XXX / 下次卖 X.XXX` → `大网最新基准 X.XXX → 下次买 X.XXX / 下次卖 X.XXX`；弹窗草稿输入实时预览下次买卖价，初始基准独立灰色提示；横栏锁定提示注明两层分离 |
+| 精度 | 所有基准写入、触发价、下次买卖价统一 `roundTick = (p) => Math.round((p + Number.EPSILON) * 1000) / 1000`；全项目无 `Math.floor(price * 1000)/1000` 向下截断 |

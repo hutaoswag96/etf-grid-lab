@@ -28,8 +28,8 @@ export interface TicketData {
 export function buildTicket(comp: EtfComputation, net: 'small' | 'large'): TicketData {
   const isSmall = net === 'small'
   const meta = comp.meta
-  // 条件单基准价取各自网当前基准（小网用 smallBasePrice / 大网用 largeBasePrice）
-  const price = isSmall ? comp.smallBasePrice : comp.largeBasePrice
+  // 条件单基准价取各自网最新基准（小网用 smallLatestBasePrice / 大网用 largeLatestBasePrice）
+  const price = isSmall ? comp.smallLatestBasePrice : comp.largeLatestBasePrice
   const down = isSmall ? comp.smallGrids : comp.largeGrids
   const up = isSmall ? comp.smallUpGrids : comp.largeUpGrids
   const step = isSmall ? comp.smallStep : comp.largeStep
@@ -51,7 +51,7 @@ export function buildTicket(comp: EtfComputation, net: 'small' | 'large'): Ticke
 
   const text = [
     `【${meta.code} ${meta.shortName} · ${isSmall ? '小网（等比）' : '大网（等差）'} 条件单】`,
-    `${isSmall ? '小网基准价' : '大网基准价'}（实盘起始）：${price.toFixed(3)}`,
+    `${isSmall ? '小网最新基准价' : '大网最新基准价'}（实盘起始）：${price.toFixed(3)}`,
     `价格区间：${lower.toFixed(3)} ~ ${upper.toFixed(3)}`,
     `触发步长：${stepText}`,
     `每笔委托数量：${shares.toLocaleString('zh-CN')} 份（固定）`,
@@ -99,7 +99,7 @@ export function OrderTicketCard({
   const t = buildTicket(comp, net)
   const color = t.isSmall ? 'var(--small)' : 'var(--large)'
   const bg = t.isSmall ? 'var(--small-bg)' : 'var(--large-bg)'
-  const price = t.isSmall ? comp.smallBasePrice : comp.largeBasePrice
+  const price = t.isSmall ? comp.smallLatestBasePrice : comp.largeLatestBasePrice
 
   return (
     <div
@@ -130,9 +130,9 @@ export function OrderTicketCard({
       </div>
 
       <Field
-        k={t.isSmall ? '① 小网基准价（实盘起始）' : '① 大网基准价（实盘起始）'}
+        k={t.isSmall ? '① 小网最新基准价（实盘起始）' : '① 大网最新基准价（实盘起始）'}
         v={`${price.toFixed(3)} 元`}
-        hint="App 里填「触发基准价」（各自网当前基准价）"
+        hint="App 里填「触发基准价」（各自网最新基准价）"
       />
       <Field
         k="② 价格区间"

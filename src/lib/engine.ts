@@ -2,6 +2,7 @@ import type {
   EtfComputation,
   EtfMeta,
   EtfPlan,
+  GridLevel,
   PoolWarning,
   RiskMode,
   Strategy,
@@ -31,7 +32,7 @@ export function makePlan(code: string, riskMode: RiskMode, weightPct = 0, enable
   const fallback = defaultGridParams(riskMode)
   // 建档时就把该标的的智能推荐值写进去（之后仍随行情刷新自动重算）
   const smart = meta ? computeSmartGrid(featuresOf(meta), meta.percentile, riskMode) : null
-  // 初始基准价在建档这一刻锁定（3 位小数）；小网/大网各有独立当前基准，初始值相同
+  // 初始基准价在建档这一刻锁定（3 位小数）；小网/大网最新基准初始值相同，之后各自独立
   const initBase = meta && meta.refPrice > 0 ? roundTick(meta.refPrice) : undefined
   return {
     code,
@@ -48,8 +49,8 @@ export function makePlan(code: string, riskMode: RiskMode, weightPct = 0, enable
     enabled,
     startPrice: initBase,
     initialBasePrice: initBase,
-    smallBasePrice: initBase,
-    largeBasePrice: initBase,
+    smallLatestBasePrice: initBase,
+    largeLatestBasePrice: initBase,
     autoResetBase: true,
   }
 }
@@ -79,27 +80,33 @@ export function computeEtfPlan(
   // 实盘微调（plan.live）优先级最高，且不改写历史成交，只影响之后的触发线
   const live = applyLive ? plan.live : undefined
   const grid = effectiveGrid(plan, meta, riskMode)
-  // 双基准：initialBasePrice 建档锁定永不变；smallBasePrice / largeBasePrice 各自独立维护。
-  // 实盘视图只认 plan 里的锚点（成交重置/手动微调写入），兼容旧存档的 live.basePrice → startPrice；
+  // 两层基准：initialBasePrice 永久冻结；smallLatestBasePrice / largeLatestBasePrice 各自独立。
+  // 实盘视图只认 plan 里持久化的两层基准（初始化/成交回算/手动微调写入），兼容旧存档字段；
   // 绝不回退到会随 30 秒快照 / 1m 同步变化的 meta.refPrice（现价只用于市值、浮盈、破网距离）
-  const legacyBase = live?.basePrice && live.basePrice > 0 ? live.basePrice : undefined
-  const legacyStart = plan.startPrice && plan.startPrice > 0 ? plan.startPrice : undefined
+  const legacyBase = live?.basePrice && live.basePrice > 0 ? roundTick(live.basePrice) : undefined
+  const legacyStart = plan.startPrice && plan.startPrice > 0 ? roundTick(plan.startPrice) : undefined
   const initialAnchor =
-    plan.initialBasePrice && plan.initialBasePrice > 0 ? plan.initialBasePrice : (legacyStart ?? legacyBase)
+    plan.initialBasePrice && plan.initialBasePrice > 0
+      ? plan.initialBasePrice
+      : (legacyStart ?? legacyBase)
   const smallAnchor =
-    plan.smallBasePrice && plan.smallBasePrice > 0
-      ? plan.smallBasePrice
-      : (legacyBase ?? legacyStart ?? initialAnchor)
+    plan.smallLatestBasePrice && plan.smallLatestBasePrice > 0
+      ? plan.smallLatestBasePrice
+      : (plan.smallBasePrice && plan.smallBasePrice > 0
+          ? plan.smallBasePrice
+          : (legacyBase ?? legacyStart ?? initialAnchor))
   const largeAnchor =
-    plan.largeBasePrice && plan.largeBasePrice > 0
-      ? plan.largeBasePrice
-      : (legacyBase ?? legacyStart ?? initialAnchor)
+    plan.largeLatestBasePrice && plan.largeLatestBasePrice > 0
+      ? plan.largeLatestBasePrice
+      : (plan.largeBasePrice && plan.largeBasePrice > 0
+          ? plan.largeBasePrice
+          : (legacyBase ?? legacyStart ?? initialAnchor))
   const initialBasePrice = roundTick(initialAnchor ?? meta.refPrice)
-  const smallBasePrice = applyLive ? roundTick(smallAnchor ?? meta.refPrice) : roundTick(meta.refPrice)
-  const largeBasePrice = applyLive ? roundTick(largeAnchor ?? meta.refPrice) : roundTick(meta.refPrice)
-  const basePrice = smallBasePrice
-  const smallBaseAdjusted = applyLive && Math.abs(smallBasePrice - initialBasePrice) > 1e-9
-  const largeBaseAdjusted = applyLive && Math.abs(largeBasePrice - initialBasePrice) > 1e-9
+  const smallLatestBasePrice = applyLive ? roundTick(smallAnchor ?? meta.refPrice) : roundTick(meta.refPrice)
+  const largeLatestBasePrice = applyLive ? roundTick(largeAnchor ?? meta.refPrice) : roundTick(meta.refPrice)
+  const basePrice = smallLatestBasePrice
+  const smallBaseAdjusted = applyLive && Math.abs(smallLatestBasePrice - initialBasePrice) > 1e-9
+  const largeBaseAdjusted = applyLive && Math.abs(largeLatestBasePrice - initialBasePrice) > 1e-9
   const basePriceAdjusted = smallBaseAdjusted || largeBaseAdjusted
   const basePriceLocked = applyLive && (smallAnchor !== undefined || largeAnchor !== undefined)
 
@@ -110,7 +117,7 @@ export function computeEtfPlan(
   }
   const largeStepLive =
     live?.largeDiff != null && live.largeDiff > 0
-      ? live.largeDiff / largeBasePrice
+      ? live.largeDiff / largeLatestBasePrice
       : live?.largeStep != null
         ? live.largeStep
         : grid.large.step
@@ -124,7 +131,7 @@ export function computeEtfPlan(
 
   const smallGridsRaw = buildGrids(
     meta.code,
-    smallBasePrice,
+    smallLatestBasePrice,
     'small',
     smallSpec,
     smallBudget,
@@ -133,7 +140,7 @@ export function computeEtfPlan(
   )
   const largeGridsRaw = buildGrids(
     meta.code,
-    largeBasePrice,
+    largeLatestBasePrice,
     'large',
     largeSpec,
     largeBudget,
@@ -161,7 +168,7 @@ export function computeEtfPlan(
   const smallUpGrids = applyTurnComp(
     buildUpGrids(
       meta.code,
-      smallBasePrice,
+      smallLatestBasePrice,
       'small',
       smallSpec.step,
       upCountFor('small', smallSpec, smallShares),
@@ -174,7 +181,7 @@ export function computeEtfPlan(
   const largeUpGrids = applyTurnComp(
     buildUpGrids(
       meta.code,
-      largeBasePrice,
+      largeLatestBasePrice,
       'large',
       largeSpec.step,
       upCountFor('large', largeSpec, largeShares),
@@ -189,10 +196,26 @@ export function computeEtfPlan(
   const largeCapitalUsed = capitalUsed(largeGrids)
   const idleCash = round2(cashAmount - smallCapitalUsed - largeCapitalUsed)
 
-  const smallDepth = maxDrawdownDepth(smallBasePrice, smallGrids)
-  const largeDepth = maxDrawdownDepth(largeBasePrice, largeGrids)
+  const smallDepth = maxDrawdownDepth(smallLatestBasePrice, smallGrids)
+  const largeDepth = maxDrawdownDepth(largeLatestBasePrice, largeGrids)
   // 大小网叠加后的理论最大抗跌深度（以最深的大网档位为准）
   const deepest = Math.max(smallDepth, largeDepth)
+
+  // 下一次网格买入 / 该格止盈卖出触发价（直接取当前生效档位，含拐点补偿后真实触发线）
+  const nextPair = (
+    grids: GridLevel[],
+    base: number,
+    net: 'small' | 'large',
+    step: number,
+  ): { buy: number; sell: number } => {
+    const g = grids.find((l) => l.shares > 0)
+    if (g) return { buy: roundTick(g.buyPrice), sell: roundTick(g.sellPrice) }
+    const buy = roundTick(net === 'small' ? base * (1 - step) : base - base * step)
+    const sell = roundTick(net === 'small' ? buy / (1 - step) : buy + base * step)
+    return { buy, sell }
+  }
+  const smallNext = nextPair(smallGrids, smallLatestBasePrice, 'small', smallSpec.step)
+  const largeNext = nextPair(largeGrids, largeLatestBasePrice, 'large', largeSpec.step)
 
   return {
     code: meta.code,
@@ -208,9 +231,13 @@ export function computeEtfPlan(
     largeStep: largeSpec.step,
     largeCount: largeGrids.length,
     basePrice: roundTick(basePrice),
-    smallBasePrice,
-    largeBasePrice,
+    smallLatestBasePrice,
+    largeLatestBasePrice,
     initialBasePrice,
+    smallNextBuy: smallNext.buy,
+    smallNextSell: smallNext.sell,
+    largeNextBuy: largeNext.buy,
+    largeNextSell: largeNext.sell,
     basePriceAdjusted,
     smallBaseAdjusted,
     largeBaseAdjusted,

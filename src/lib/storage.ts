@@ -3,6 +3,7 @@ import { makePlan } from './engine'
 import { CLASSIC_TEMPLATE, ETF_MAP } from './demoData'
 import { allocatePlans } from './allocate'
 import { matchTrades } from './trade'
+import { roundTick } from './fee'
 
 const K_STRATEGY = 'etf-grid-lab:strategy:v1'
 const K_TRADES = 'etf-grid-lab:trades:v1'
@@ -45,33 +46,37 @@ export const storage = {
       if (parsed.allocMode === 'balanced') {
         parsed.plans = allocatePlans(parsed.plans, 'balanced')
       }
-      // 双基准迁移（兼容旧存档）：
-      // 初始基准 initialBasePrice = 旧 startPrice → 旧 live.basePrice → 当前参考价（一次性冻结，永不改动）
-      // 小网/大网当前基准默认都继承旧单一基准（后续各自独立：成交重置 / 手动微调）
+      // 两层基准迁移（兼容旧存档）：
+      // 初始基准 initialBasePrice = 旧 initialBasePrice → startPrice → live.basePrice → 当前参考价（一次性冻结，永不改动）
+      // 小网/大网最新基准默认继承旧单一基准；启动后 store 会按全部历史流水再回算一次
       parsed.plans = parsed.plans.map((p) => {
-        const legacyStart = p.startPrice && p.startPrice > 0 ? p.startPrice : undefined
-        const legacyBase = p.live?.basePrice && p.live.basePrice > 0 ? p.live.basePrice : undefined
+        const legacyStart = p.startPrice && p.startPrice > 0 ? roundTick(p.startPrice) : undefined
+        const legacyBase = p.live?.basePrice && p.live.basePrice > 0 ? roundTick(p.live.basePrice) : undefined
         const refPx = ETF_MAP[p.code]?.refPrice
-        const px = refPx && refPx > 0 ? Number(refPx.toFixed(3)) : undefined
+        const px = refPx && refPx > 0 ? roundTick(refPx) : undefined
         const initial =
           p.initialBasePrice && p.initialBasePrice > 0
-            ? p.initialBasePrice
+            ? roundTick(p.initialBasePrice)
             : (legacyStart ?? legacyBase ?? (p.enabled ? px : undefined))
-        const initialBasePrice = initial && initial > 0 ? Number(initial.toFixed(3)) : undefined
         const small =
-          p.smallBasePrice && p.smallBasePrice > 0
-            ? p.smallBasePrice
-            : (legacyBase ?? legacyStart ?? initialBasePrice)
+          p.smallLatestBasePrice && p.smallLatestBasePrice > 0
+            ? p.smallLatestBasePrice
+            : p.smallBasePrice && p.smallBasePrice > 0
+              ? p.smallBasePrice
+              : (legacyBase ?? legacyStart ?? initial)
         const large =
-          p.largeBasePrice && p.largeBasePrice > 0
-            ? p.largeBasePrice
-            : (legacyBase ?? legacyStart ?? initialBasePrice)
+          p.largeLatestBasePrice && p.largeLatestBasePrice > 0
+            ? p.largeLatestBasePrice
+            : p.largeBasePrice && p.largeBasePrice > 0
+              ? p.largeBasePrice
+              : (legacyBase ?? legacyStart ?? initial)
+        const { smallBasePrice: _s, largeBasePrice: _l, ...rest } = p
         return {
-          ...p,
-          startPrice: legacyStart ?? initialBasePrice,
-          initialBasePrice,
-          smallBasePrice: small && small > 0 ? Number(small.toFixed(3)) : undefined,
-          largeBasePrice: large && large > 0 ? Number(large.toFixed(3)) : undefined,
+          ...rest,
+          startPrice: legacyStart ?? initial,
+          initialBasePrice: initial,
+          smallLatestBasePrice: small && small > 0 ? roundTick(small) : undefined,
+          largeLatestBasePrice: large && large > 0 ? roundTick(large) : undefined,
           autoResetBase: p.autoResetBase !== false,
         }
       })

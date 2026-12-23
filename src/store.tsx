@@ -17,7 +17,7 @@ import { computeKpi, computePortfolio, makePlan, type PortfolioResult } from './
 import { computePool, describeTradeImpact, matchTrades, openPositionShares, type MatchResult } from './lib/trade'
 import { storage } from './lib/storage'
 import { computeBasePct, roundTick } from './lib/fee'
-import { applyFillBaseReset, fillNetsOf, type BaseFill } from './lib/basePrice'
+import { recomputeLatestBases, type LatestBaseChange } from './lib/basePrice'
 import { allocatePlans, setPlanWeight } from './lib/allocate'
 import { computeSmartGrid, featuresOf } from './lib/smartGrid'
 import { buildDemoTrades, demoTradesStale, isDemoTrade } from './lib/demoTrades'
@@ -110,7 +110,8 @@ interface Store {
     id: string,
     patch: Partial<Pick<Trade, 'price' | 'shares' | 'fee' | 'time' | 'side' | 'net' | 'note'>>,
   ) => string | null
-  deleteTrade: (id: string) => void
+  /** 删除一笔流水并按剩余流水回算最新基准，返回摘要（用于 toast） */
+  deleteTrade: (id: string) => string
   seedDemoTrades: () => void
   clearTrades: () => void
   /** 1 分钟 K 线自动记账状态与最近一次同步报告 */
@@ -138,9 +139,9 @@ interface Store {
     code: string,
     live: LiveStrategy,
     summary: string,
-    base?: { smallBasePrice?: number; largeBasePrice?: number; autoResetBase?: boolean },
+    base?: { smallLatestBasePrice?: number; largeLatestBasePrice?: number; autoResetBase?: boolean },
   ) => void
-  /** 记底仓时顺手把实际成交价同步为小网/大网当前基准价（initialBasePrice 永不变） */
+  /** 记底仓时顺手把实际成交价同步为小网/大网最新基准价（initialBasePrice 永不变） */
   syncLiveBasePrice: (code: string, price: number, summary?: string) => void
   /** 恢复为最初推荐值：清空实盘微调并回到智能推荐参数（历史流水保持不变） */
   restoreLiveStrategy: (code: string) => void
@@ -161,6 +162,18 @@ export interface SyncReport {
   fullToday?: boolean
   /** 有分钟缺失的标的数 */
   warnings?: number
+}
+
+/** 基准价联动变化摘要（用于 toast） */
+function baseChangeNote(changes: LatestBaseChange[]): string {
+  return changes
+    .map(
+      (c) =>
+        `${c.net === 'small' ? '小网' : '大网'}最新基准 ${c.from.toFixed(3)} → ${c.to.toFixed(3)}${
+          c.source === 'initial' ? '（回到初始基准）' : ''
+        }`,
+    )
+    .join('；')
 }
 
 const Ctx = createContext<Store | null>(null)
@@ -241,8 +254,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             if (!(merged.startPrice && merged.startPrice > 0)) merged.startPrice = px
             if (!(merged.initialBasePrice && merged.initialBasePrice > 0)) merged.initialBasePrice = merged.startPrice
             const legacyLive = merged.live?.basePrice && merged.live.basePrice > 0 ? roundTick(merged.live.basePrice) : undefined
-            if (!(merged.smallBasePrice && merged.smallBasePrice > 0)) merged.smallBasePrice = legacyLive ?? merged.initialBasePrice
-            if (!(merged.largeBasePrice && merged.largeBasePrice > 0)) merged.largeBasePrice = legacyLive ?? merged.initialBasePrice
+            const legacySmall = merged.smallLatestBasePrice ?? merged.smallBasePrice
+            const legacyLarge = merged.largeLatestBasePrice ?? merged.largeBasePrice
+            if (!(legacySmall && legacySmall > 0)) merged.smallLatestBasePrice = legacyLive ?? merged.initialBasePrice
+            if (!(legacyLarge && legacyLarge > 0)) merged.largeLatestBasePrice = legacyLive ?? merged.initialBasePrice
             if (merged.autoResetBase === undefined) merged.autoResetBase = true
           }
         }
@@ -426,13 +441,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
       let next: EtfPlan[]
       const frozen = (p: EtfPlan): EtfPlan => {
+        const curSmall = p.smallLatestBasePrice ?? p.smallBasePrice
+        const curLarge = p.largeLatestBasePrice ?? p.largeBasePrice
         if (
           p.initialBasePrice &&
           p.initialBasePrice > 0 &&
-          p.smallBasePrice &&
-          p.smallBasePrice > 0 &&
-          p.largeBasePrice &&
-          p.largeBasePrice > 0
+          curSmall &&
+          curSmall > 0 &&
+          curLarge &&
+          curLarge > 0
         ) {
           return p.autoResetBase === undefined ? { ...p, autoResetBase: true } : p
         }
@@ -443,14 +460,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           p.initialBasePrice && p.initialBasePrice > 0
             ? p.initialBasePrice
             : (p.startPrice && p.startPrice > 0 ? p.startPrice : (legacyLive ?? px))
-        return {
+        const next: EtfPlan = {
           ...p,
           startPrice: p.startPrice ?? initial,
           initialBasePrice: initial,
-          smallBasePrice: p.smallBasePrice && p.smallBasePrice > 0 ? p.smallBasePrice : (legacyLive ?? initial),
-          largeBasePrice: p.largeBasePrice && p.largeBasePrice > 0 ? p.largeBasePrice : (legacyLive ?? initial),
+          smallLatestBasePrice: curSmall && curSmall > 0 ? roundTick(curSmall) : (legacyLive ?? initial),
+          largeLatestBasePrice: curLarge && curLarge > 0 ? roundTick(curLarge) : (legacyLive ?? initial),
           autoResetBase: p.autoResetBase !== false,
         }
+        delete next.smallBasePrice
+        delete next.largeBasePrice
+        return next
       }
       if (mode === 'append') {
         // 只补缺失的模板标的；已在列表里的模板标的顺手勾上，不改用户权重
@@ -522,25 +542,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       }
       const ctx = { strategy, portfolio: livePortfolio }
       const before = matchTrades(trades, ctx)
-      const after = matchTrades([...trades, trade], ctx)
-      setTrades((prev) => [...prev, trade])
-      // 成交后重置对应网基准（小网成交只动 smallBasePrice，大网成交只动 largeBasePrice）
+      const nextTrades = [...trades, trade]
+      const after = matchTrades(nextTrades, ctx)
+      setTrades(nextTrades)
+      // 成交后按全部剩余流水全量回算：对应网最新基准 = 该网最后一笔成交价（另一张网不动，初始基准永不动）
+      const rec = recomputeLatestBases(strategy.plans, after.ledgerTrades)
       let resetNote = ''
-      const lt = after.byTrade[trade.id]
-      const nets = lt ? fillNetsOf(lt) : []
-      const plan = strategy.plans.find((p) => p.code === trade.code)
-      if (nets.length && plan && plan.autoResetBase !== false) {
-        const fills: BaseFill[] = nets.map((net) => ({ code: trade.code, net, price: trade.price }))
-        const preview = applyFillBaseReset(strategy.plans, fills)
-        if (preview.changes.length) {
-          setStrategyRaw((s) => {
-            const r = applyFillBaseReset(s.plans, fills)
-            return r.changes.length ? { ...s, updatedAt: new Date().toISOString(), plans: r.plans } : s
-          })
-          resetNote = preview.changes
-            .map((c) => `${c.net === 'small' ? '小网' : '大网'}基准已重置为 ${c.to.toFixed(3)}`)
-            .join('、')
-        }
+      if (rec.changed) {
+        setStrategyRaw((s) => {
+          const r = recomputeLatestBases(s.plans, after.ledgerTrades)
+          return r.changed ? { ...s, updatedAt: new Date().toISOString(), plans: r.plans } : s
+        })
+        resetNote = baseChangeNote(rec.changes)
       }
       const impact = describeTradeImpact(before, after, trade.id) ?? '已记账，全账本已实时联动重算'
       return resetNote ? `${impact}；${resetNote}` : impact
@@ -551,15 +564,37 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const updateTrade = useCallback<Store['updateTrade']>((id, patch) => {
     const ctx = { strategy, portfolio: livePortfolio }
     const before = matchTrades(trades, ctx)
-    const next = trades.map((t) => (t.id === id ? { ...t, ...patch } : t))
-    const after = matchTrades(next, ctx)
-    setTrades(next)
-    return describeTradeImpact(before, after, id)
+    const nextTrades = trades.map((t) => (t.id === id ? { ...t, ...patch } : t))
+    const after = matchTrades(nextTrades, ctx)
+    setTrades(nextTrades)
+    // 修改流水（成交价 / 时间 / 份数）后，按剩余流水的最新成交价重新回算最新基准
+    const rec = recomputeLatestBases(strategy.plans, after.ledgerTrades)
+    let resetNote = ''
+    if (rec.changed) {
+      setStrategyRaw((s) => {
+        const r = recomputeLatestBases(s.plans, after.ledgerTrades)
+        return r.changed ? { ...s, updatedAt: new Date().toISOString(), plans: r.plans } : s
+      })
+      resetNote = baseChangeNote(rec.changes)
+    }
+    const impact = describeTradeImpact(before, after, id)
+    return [impact, resetNote].filter(Boolean).join('；')
   }, [strategy, livePortfolio, trades])
 
-  const deleteTrade = useCallback((id: string) => {
-    setTrades((prev) => prev.filter((t) => t.id !== id))
-  }, [])
+  const deleteTrade = useCallback<Store['deleteTrade']>((id) => {
+    const ctx = { strategy, portfolio: livePortfolio }
+    const nextTrades = trades.filter((t) => t.id !== id)
+    const after = matchTrades(nextTrades, ctx)
+    setTrades(nextTrades)
+    // 删除最近一笔成交后，按剩余流水最新成交价回算；该网已无成交则回到初始基准
+    const rec = recomputeLatestBases(strategy.plans, after.ledgerTrades)
+    if (!rec.changed) return '已删除该笔流水，账本已实时重算'
+    setStrategyRaw((s) => {
+      const r = recomputeLatestBases(s.plans, after.ledgerTrades)
+      return r.changed ? { ...s, updatedAt: new Date().toISOString(), plans: r.plans } : s
+    })
+    return `已删除该笔流水；${baseChangeNote(rec.changes)}`
+  }, [strategy, livePortfolio, trades])
 
   /* ---------------------- 通道 A：盘中实时快照（30 秒） ---------------------- */
   const quoteCodesKey = strategy.plans
@@ -695,22 +730,20 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           now,
         })
         const fresh = out.trades.filter((t) => !trades.some((x) => x.id === t.id))
+        let syncBaseNote = ''
         if (fresh.length) {
-          setTrades((prev) => {
-            const ids = new Set(prev.map((t) => t.id))
-            const add = fresh.filter((t) => !ids.has(t.id))
-            return add.length ? [...prev, ...add] : prev
-          })
-          // 本次自动成交后，仅重置对应网基准（按时间取每网最后一笔成交价；大网/小网互不影响）
-          const fills: BaseFill[] = []
-          for (const t of [...fresh].sort((a, b) => Date.parse(a.time) - Date.parse(b.time))) {
-            for (const net of fillNetsOf(t)) fills.push({ code: t.code, net, price: t.price })
-          }
-          if (fills.length) {
+          const have = new Set(trades.map((t) => t.id))
+          const nextTrades = [...trades, ...fresh.filter((t) => !have.has(t.id))]
+          setTrades(nextTrades)
+          // 本次自动成交后，按全部剩余流水全量回算对应网最新基准（小网/大网互不影响）
+          const after = matchTrades(nextTrades, { strategy, portfolio: livePortfolio })
+          const rec = recomputeLatestBases(strategy.plans, after.ledgerTrades)
+          if (rec.changed) {
             setStrategyRaw((s) => {
-              const r = applyFillBaseReset(s.plans, fills)
-              return r.changes.length ? { ...s, updatedAt: new Date().toISOString(), plans: r.plans } : s
+              const r = recomputeLatestBases(s.plans, after.ledgerTrades)
+              return r.changed ? { ...s, updatedAt: new Date().toISOString(), plans: r.plans } : s
             })
+            syncBaseNote = baseChangeNote(rec.changes)
           }
         }
         setAutoSync(out.state)
@@ -739,7 +772,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           (failed > 0 && added === 0
             ? `${modeText}：${failed} 只获取失败，本次未产生新记录`
             : `${fullToday ? '补拉今日 1m：' : ''}${modeText}：新增自动记账 ${added} 笔（买 ${buys} · 卖 ${sells}）${failed ? `，${failed} 只获取失败` : ''}`) +
-          (warnings ? `；${warnings} 只分钟数据缺失（已兜底，可重试）` : '')
+          (warnings ? `；${warnings} 只分钟数据缺失（已兜底，可重试）` : '') +
+          (syncBaseNote ? `；${syncBaseNote}` : '')
         const report: SyncReport = {
           at: new Date().toISOString(),
           added,
@@ -790,13 +824,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       let changed = false
       const plans = s.plans.map((p) => {
         if (!p.enabled) return p
+        const curSmall = p.smallLatestBasePrice ?? p.smallBasePrice
+        const curLarge = p.largeLatestBasePrice ?? p.largeBasePrice
         if (
           p.initialBasePrice &&
           p.initialBasePrice > 0 &&
-          p.smallBasePrice &&
-          p.smallBasePrice > 0 &&
-          p.largeBasePrice &&
-          p.largeBasePrice > 0
+          curSmall &&
+          curSmall > 0 &&
+          curLarge &&
+          curLarge > 0
         ) {
           return p
         }
@@ -809,14 +845,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             : (p.startPrice && p.startPrice > 0 ? p.startPrice : (legacyLive ?? px))
         if (!(initial && initial > 0)) return p
         changed = true
-        return {
+        const next: EtfPlan = {
           ...p,
           startPrice: p.startPrice ?? initial,
           initialBasePrice: initial,
-          smallBasePrice: p.smallBasePrice && p.smallBasePrice > 0 ? p.smallBasePrice : (legacyLive ?? initial),
-          largeBasePrice: p.largeBasePrice && p.largeBasePrice > 0 ? p.largeBasePrice : (legacyLive ?? initial),
+          smallLatestBasePrice: curSmall && curSmall > 0 ? roundTick(curSmall) : (legacyLive ?? initial),
+          largeLatestBasePrice: curLarge && curLarge > 0 ? roundTick(curLarge) : (legacyLive ?? initial),
           autoResetBase: p.autoResetBase !== false,
         }
+        delete next.smallBasePrice
+        delete next.largeBasePrice
+        return next
       })
       return changed ? { ...s, updatedAt: now, plans } : s
     })
@@ -836,9 +875,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           live: { ...live, updatedAt: now },
           liveLog: [...(p.liveLog ?? []), { at: now, kind: 'manual' as const, text: summary }].slice(-40),
         }
-        if (base?.smallBasePrice && base.smallBasePrice > 0) next.smallBasePrice = roundTick(base.smallBasePrice)
-        if (base?.largeBasePrice && base.largeBasePrice > 0) next.largeBasePrice = roundTick(base.largeBasePrice)
+        if (base?.smallLatestBasePrice && base.smallLatestBasePrice > 0) next.smallLatestBasePrice = roundTick(base.smallLatestBasePrice)
+        if (base?.largeLatestBasePrice && base.largeLatestBasePrice > 0) next.largeLatestBasePrice = roundTick(base.largeLatestBasePrice)
         if (base?.autoResetBase !== undefined) next.autoResetBase = base.autoResetBase
+        delete next.smallBasePrice
+        delete next.largeBasePrice
         return next
       }),
     }))
@@ -853,29 +894,31 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const target = s.plans.find((p) => p.code === code)
       if (!target) return s
       const prev =
-        target.smallBasePrice ?? target.live?.basePrice ?? target.initialBasePrice ?? target.startPrice ?? ETF_MAP[code]?.refPrice ?? price
+        target.smallLatestBasePrice ?? target.smallBasePrice ?? target.live?.basePrice ?? target.initialBasePrice ?? target.startPrice ?? ETF_MAP[code]?.refPrice ?? price
       return {
         ...s,
         updatedAt: now,
-        plans: s.plans.map((p) =>
-          p.code === code
-            ? {
-                ...p,
-                smallBasePrice: next,
-                largeBasePrice: next,
-                liveLog: [
-                  ...(p.liveLog ?? []),
-                  {
-                    at: now,
-                    kind: 'base-sync' as const,
-                    text:
-                      summary ??
-                      `记底仓按实际成交价同步小网/大网基准价 ${prev.toFixed(3)} → ${price.toFixed(3)}`,
-                  },
-                ].slice(-40),
-              }
-            : p,
-        ),
+        plans: s.plans.map((p) => {
+          if (p.code !== code) return p
+          const nextPlan: EtfPlan = {
+            ...p,
+            smallLatestBasePrice: next,
+            largeLatestBasePrice: next,
+            liveLog: [
+              ...(p.liveLog ?? []),
+              {
+                at: now,
+                kind: 'base-sync' as const,
+                text:
+                  summary ??
+                  `记底仓按实际成交价同步小网/大网最新基准 ${prev.toFixed(3)} → ${price.toFixed(3)}`,
+              },
+            ].slice(-40),
+          }
+          delete nextPlan.smallBasePrice
+          delete nextPlan.largeBasePrice
+          return nextPlan
+        }),
       }
     })
   }, [])
@@ -892,24 +935,27 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ? p.initialBasePrice
             : p.startPrice && p.startPrice > 0
               ? p.startPrice
-              : p.smallBasePrice
-        return {
+              : (p.smallLatestBasePrice ?? p.smallBasePrice)
+        const nextPlan: EtfPlan = {
           ...p,
           live: undefined,
           smallAuto: true,
           largeAuto: true,
           basePctAuto: true,
-          ...(initial && initial > 0 ? { smallBasePrice: initial, largeBasePrice: initial } : {}),
+          ...(initial && initial > 0 ? { smallLatestBasePrice: initial, largeLatestBasePrice: initial } : {}),
           autoResetBase: true,
           liveLog: [
             ...(p.liveLog ?? []),
             {
               at: now,
               kind: 'restore' as const,
-              text: '恢复为最初推荐值（清除实盘微调，小网/大网基准回到初始基准；历史流水不变）',
+              text: '恢复为最初推荐值（清除实盘微调，小网/大网最新基准回到初始基准；历史流水不变）',
             },
           ].slice(-40),
         }
+        delete nextPlan.smallBasePrice
+        delete nextPlan.largeBasePrice
+        return nextPlan
       }),
     }))
   }, [])
@@ -955,11 +1001,33 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setTrades((prev) => [...prev.filter((t) => !isDemoTrade(t)), ...buildDemoTrades(portfolio, strategy.fee, strategy.id)])
   }, [trades, portfolio, strategy.fee, strategy.id, metaTick])
 
-  const clearTrades = useCallback(() => setTrades([]), [])
+  const clearTrades = useCallback(() => {
+    setTrades([])
+    // 清空全部流水：小网/大网最新基准回到初始基准（初始基准永不动）
+    setStrategyRaw((s) => {
+      const r = recomputeLatestBases(s.plans, [])
+      return r.changed ? { ...s, updatedAt: new Date().toISOString(), plans: r.plans } : s
+    })
+  }, [])
+
+  // 启动一次性对账：旧版「修改/删除流水后未回算」的历史数据，按剩余真实流水重新回算小网/大网最新基准
+  useEffect(() => {
+    const FLAG = 'etf-grid-lab:latest-base-version'
+    if (localStorage.getItem(FLAG) === '1') return
+    localStorage.setItem(FLAG, '1')
+    setStrategyRaw((s) => {
+      const ctx = { strategy: s, portfolio: computePortfolio(s, true) }
+      const ledger = matchTrades(trades, ctx).ledgerTrades
+      const r = recomputeLatestBases(s.plans, ledger)
+      return r.changed ? { ...s, updatedAt: new Date().toISOString(), plans: r.plans } : s
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const resetAll = useCallback(() => {
     storage.resetAll()
     localStorage.removeItem('etf-grid-lab:ledger-version')
+    localStorage.removeItem('etf-grid-lab:latest-base-version')
     setStrategyRaw(storage.loadStrategy())
     setTrades([])
     setAutoSync({ autoOnOpen: false, autoRefresh: true, codes: {} })

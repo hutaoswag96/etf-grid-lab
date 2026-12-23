@@ -75,7 +75,7 @@ function evalRisks(comp: EtfComputation, price: number, pool: ReturnType<typeof 
     const lowest = Math.min(...grids.map((g) => g.buyPrice))
     const step = net === 'small' ? comp.smallStep : comp.largeStep
     const label = net === 'small' ? '小网' : '大网'
-    const base = net === 'small' ? comp.smallBasePrice : comp.largeBasePrice
+    const base = net === 'small' ? comp.smallLatestBasePrice : comp.largeLatestBasePrice
     if (price < lowest) {
       out.push({
         level: 'danger',
@@ -729,9 +729,10 @@ export default function ChartPage() {
                 {meta.listedShort ? '（上市不满3年，按全部历史）' : ''}
               </span>
               <span className="num">年化波动 {pct(meta.annualVol, 1)}</span>
-              <span className="num" title="小网 / 大网各自独立的当前基准价；不随实时行情变动">
-                小网基准 <b style={{ color: 'var(--small)' }}>{active?.smallBasePrice.toFixed(3) ?? '—'}</b> · 大网基准{' '}
-                <b style={{ color: 'var(--large)' }}>{active?.largeBasePrice.toFixed(3) ?? '—'}</b>
+              <span className="num" title="初始基准永不变；小网/大网最新基准仅在对应网成交或微调保存时改写，不随实时行情变动">
+                <span className="muted">初始基准 {active?.initialBasePrice.toFixed(3) ?? '—'}</span> · 小网最新基准{' '}
+                <b style={{ color: 'var(--small)' }}>{active?.smallLatestBasePrice.toFixed(3) ?? '—'}</b> · 大网最新基准{' '}
+                <b style={{ color: 'var(--large)' }}>{active?.largeLatestBasePrice.toFixed(3) ?? '—'}</b>
               </span>
               {meta.pct1y !== undefined && <span className="num">近1年分位 {meta.pct1y.toFixed(1)}%</span>}
               <span className="num">当前视图成交点 {visiblePoints.length} / {myTrades.length}</span>
