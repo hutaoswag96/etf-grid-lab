@@ -227,6 +227,8 @@ export interface Trade {
   source?: TradeSource
   /** 触发该笔的网格归属（自动记账高抛卖出 net='base'，但触发网仍为 small/large，用于成交后重置对应网基准） */
   gridNet?: 'small' | 'large'
+  /** 持仓成本校准（仅 source='calibrate'）：只调整当前未平批次成本金额，不改份数、配对、已实现利润与资金池 */
+  costAdjust?: number
 }
 
 /** 单笔流水在联动账本中的解析结果 */

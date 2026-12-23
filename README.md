@@ -454,3 +454,14 @@ GET  /api/pool/:strategyId             -> PoolSnapshot
 | 下次买卖价 | `EtfComputation` 新增 `smallNextBuy/smallNextSell/largeNextBuy/largeNextSell`，直接取当前生效第一档网格（含拐点补偿与 roundTick），缺失时按步长公式兜底；网格清单/条件单/K 线同步使用各自最新基准 |
 | UI | 实盘策略横栏与「微调」弹窗统一展示：`初始基准 X.XXX`（灰字固定参考）→ `小网最新基准 X.XXX → 下次买 X.XXX / 下次卖 X.XXX` → `大网最新基准 X.XXX → 下次买 X.XXX / 下次卖 X.XXX`；弹窗草稿输入实时预览下次买卖价，初始基准独立灰色提示；横栏锁定提示注明两层分离 |
 | 精度 | 所有基准写入、触发价、下次买卖价统一 `roundTick = (p) => Math.round((p + Number.EPSILON) * 1000) / 1000`；全项目无 `Math.floor(price * 1000)/1000` 向下截断 |
+
+### 微调保存修复 + 初始基准可设置 + 真实持仓份数/金额可校准（2026-12-23 三轮）
+
+| 项 | 实现 |
+|---|---|
+| 微调保存 Bug | 修复 `setDraftLargeBase` / `setDraftBothBases` 仍写旧字段 `largeBasePrice/smallBasePrice` 导致大网最新基准与一键对齐保存被忽略；全部改写 `smallLatestBasePrice/largeLatestBasePrice` |
+| 初始基准可设置 | 「微调」弹窗新增 `初始基准价（初始建仓参考）` 输入，保存写入 `initialBasePrice`（并同步 `startPrice` 兼容字段）；保存后固定参考，不随成交/行情变动；改初始基准时，没有对应网成交的网自动跟随新初始值，已有成交的网保持最后一笔成交价 |
+| 三层一起保存 | `setLiveStrategy` 的 base 参数扩展为 `initialBasePrice / smallLatestBasePrice / largeLatestBasePrice / autoResetBase`，三项一次保存并写入微调记录；重载后保持 |
+| 真实持仓校准 | 新增 `calibrateHoldings(targets: { shares?, cost? })`：份数差异生成底仓校准流水（`source='calibrate'`，减记不生成高抛待回补、不计回笼现金）；金额差异生成 `costAdjust` 成本校准单（零份数，仅摊到未平批次成本，不改份数/共用池/已实现利润）；「真实持仓守恒」表新增「持仓成本 / 均价」列与「设置持仓（份数 / 金额）」入口，工具栏「校准持仓」同步打开同一弹窗 |
+| 校准单边界 | `fillNetsOf` 忽略 `source='calibrate'`（及 demo），持仓校准/成本校准不会被误判为小网/大网成交去改写最新基准；`backup.normalizeTrades` 保留 `costAdjust` 并保留零份数成本校准单 |
+| 展示 | 真实持仓表列改为：实际总持仓 / 底仓份数（含建仓进度）/ 小网 / 大网 / 持仓成本（含均价）/ 合计市值 / 浮盈 / 底仓回笼现金；零份数成本校准单不在交易流水表占行 |

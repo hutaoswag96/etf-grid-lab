@@ -14,10 +14,13 @@ import { roundTick } from './fee'
 
 /** 从已解析流水判断这笔成交触发了哪张网（小网/大网） */
 export function fillNetsOf(t: {
+  source?: string
   gridNet?: 'small' | 'large'
   net?: LedgerTrade['net']
   allocations?: LedgerTrade['allocations']
 }): ('small' | 'large')[] {
+  // 持仓校准 / 演示流水不是网格真实成交，不参与「最新基准」回算
+  if (t.source === 'calibrate' || t.source === 'demo') return []
   if (t.gridNet === 'small' || t.gridNet === 'large') return [t.gridNet]
   const set = new Set<'small' | 'large'>()
   for (const a of t.allocations ?? []) {

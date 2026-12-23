@@ -89,6 +89,11 @@ function normalizeTrades(arr: unknown[]): Trade[] {
       const rawNet = x.net ?? 'auto'
       const net: TradeNet =
         rawNet === 'base' || rawNet === 'small' || rawNet === 'large' ? rawNet : 'auto'
+      const source = (x.source ?? 'manual') as TradeSource
+      const costAdjust =
+        typeof x.costAdjust === 'number' && Number.isFinite(x.costAdjust) && Math.abs(x.costAdjust) >= 0.005
+          ? Math.round(x.costAdjust * 100) / 100
+          : undefined
       return {
         id: String(x.id ?? `legacy-${i}`),
         strategyId: String(x.strategyId ?? 'stg-default'),
@@ -100,11 +105,17 @@ function normalizeTrades(arr: unknown[]): Trade[] {
         fee: Number(x.fee) || 0,
         time: typeof x.time === 'string' && Number.isFinite(Date.parse(x.time)) ? x.time : new Date().toISOString(),
         note: typeof x.note === 'string' ? x.note : undefined,
-        source: (x.source ?? 'manual') as TradeSource,
+        source,
         ...(x.gridNet === 'small' || x.gridNet === 'large' ? { gridNet: x.gridNet as 'small' | 'large' } : {}),
+        ...(costAdjust !== undefined ? { costAdjust } : {}),
       }
     })
-    .filter((t) => t.code && t.price > 0 && t.shares > 0)
+    .filter(
+      (t) =>
+        t.code &&
+        ((t.price > 0 && t.shares > 0) ||
+          (t.source === 'calibrate' && typeof t.costAdjust === 'number' && Math.abs(t.costAdjust) >= 0.005)),
+    )
 }
 
 export function parseBackup(text: string): WorkspaceBackup {

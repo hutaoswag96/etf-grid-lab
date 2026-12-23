@@ -16,7 +16,7 @@ import type {
 import { computeKpi, computePortfolio, makePlan, type PortfolioResult } from './lib/engine'
 import { computePool, describeTradeImpact, matchTrades, openPositionShares, type MatchResult } from './lib/trade'
 import { storage } from './lib/storage'
-import { computeBasePct, roundTick } from './lib/fee'
+import { computeBasePct, round2, roundTick } from './lib/fee'
 import { recomputeLatestBases, type LatestBaseChange } from './lib/basePrice'
 import { allocatePlans, setPlanWeight } from './lib/allocate'
 import { computeSmartGrid, featuresOf } from './lib/smartGrid'
@@ -139,14 +139,22 @@ interface Store {
     code: string,
     live: LiveStrategy,
     summary: string,
-    base?: { smallLatestBasePrice?: number; largeLatestBasePrice?: number; autoResetBase?: boolean },
+    base?: {
+      initialBasePrice?: number
+      smallLatestBasePrice?: number
+      largeLatestBasePrice?: number
+      autoResetBase?: boolean
+    },
   ) => void
   /** 记底仓时顺手把实际成交价同步为小网/大网最新基准价（initialBasePrice 永不变） */
   syncLiveBasePrice: (code: string, price: number, summary?: string) => void
   /** 恢复为最初推荐值：清空实盘微调并回到智能推荐参数（历史流水保持不变） */
   restoreLiveStrategy: (code: string) => void
-  /** 按券商 App 实际持仓份数一键校准（差异记为底仓调整流水） */
-  calibratePositions: (targets: Record<string, number>) => number
+  /** 校准真实持仓：份数差异记底仓调整流水，金额差异记持仓成本校准（不改份数/资金池/已实现利润） */
+  calibrateHoldings: (targets: Record<string, { shares?: number; cost?: number }>) => {
+    count: number
+    message: string
+  }
   resetAll: () => void
 }
 
@@ -875,6 +883,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           live: { ...live, updatedAt: now },
           liveLog: [...(p.liveLog ?? []), { at: now, kind: 'manual' as const, text: summary }].slice(-40),
         }
+        if (base?.initialBasePrice && base.initialBasePrice > 0) {
+          next.initialBasePrice = roundTick(base.initialBasePrice)
+          next.startPrice = next.initialBasePrice
+        }
         if (base?.smallLatestBasePrice && base.smallLatestBasePrice > 0) next.smallLatestBasePrice = roundTick(base.smallLatestBasePrice)
         if (base?.largeLatestBasePrice && base.largeLatestBasePrice > 0) next.largeLatestBasePrice = roundTick(base.largeLatestBasePrice)
         if (base?.autoResetBase !== undefined) next.autoResetBase = base.autoResetBase
@@ -960,33 +972,112 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }))
   }, [])
 
-  const calibratePositions = useCallback(
-    (targets: Record<string, number>): number => {
-      const open = openPositionShares(matched)
+  const calibrateHoldings = useCallback<Store['calibrateHoldings']>(
+    (targets) => {
+      const now = new Date().toISOString()
+      const ctx = { strategy, portfolio: livePortfolio }
+      let nextTrades = [...trades]
       let count = 0
-      for (const [code, targetRaw] of Object.entries(targets)) {
+      const notes: string[] = []
+
+      for (const [code, tgt] of Object.entries(targets)) {
         const meta = ETF_MAP[code]
         if (!meta) continue
-        const cur = open[code] ?? 0
-        const target = Math.max(0, Math.round(targetRaw))
-        const diff = target - cur
-        if (!diff) continue
-        addTrade({
-          code,
-          net: 'base',
-          side: diff > 0 ? 'buy' : 'sell',
-          price: meta.refPrice,
-          shares: Math.abs(diff),
-          fee: 0,
-          time: new Date().toISOString(),
-          note: `持仓校准（按券商 App 实际 ${target.toLocaleString()} 份，账上 ${cur.toLocaleString()} 份，差异 ${diff > 0 ? '+' : ''}${diff.toLocaleString()} 份）`,
-          source: 'calibrate',
-        })
-        count++
+        const curM = matchTrades(nextTrades, ctx)
+        const ps = curM.positionsByCode[code]
+        const curShares = ps?.totalShares ?? 0
+        const wantShares =
+          tgt.shares !== undefined && Number.isFinite(tgt.shares)
+            ? Math.max(0, Math.round(tgt.shares))
+            : curShares
+        const wantCost =
+          tgt.cost !== undefined && Number.isFinite(tgt.cost) && tgt.cost >= 0
+            ? round2(tgt.cost)
+            : undefined
+        const diff = wantShares - curShares
+        let did = false
+
+        // ① 份数差异：生成一笔底仓校准流水（source='calibrate'，不触发高抛待回补）
+        if (diff !== 0) {
+          const px =
+            meta.refPrice > 0
+              ? roundTick(meta.refPrice)
+              : wantCost && wantShares > 0
+                ? roundTick(wantCost / wantShares)
+                : 0.001
+          nextTrades.push({
+            id: `cal-${code}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            strategyId: strategy.id,
+            code,
+            net: 'base',
+            side: diff > 0 ? 'buy' : 'sell',
+            price: px,
+            shares: Math.abs(diff),
+            fee: 0,
+            time: now,
+            note: `持仓校准（份数 ${curShares.toLocaleString()} → ${wantShares.toLocaleString()}，${
+              diff > 0 ? '补买' : '减记'
+            } ${Math.abs(diff).toLocaleString()} 份）`,
+            source: 'calibrate',
+          })
+          count++
+          did = true
+        }
+
+        // ② 金额差异：记录成本校准差额，把当前未平批次成本精确调到目标金额
+        if (wantCost !== undefined) {
+          const afterShare = matchTrades(nextTrades, ctx)
+          const ps2 = afterShare.positionsByCode[code]
+          const costNow = round2((ps2?.baseCost ?? 0) + (ps2?.gridCost ?? 0))
+          const delta = round2(wantCost - costNow)
+          if (Math.abs(delta) >= 0.005) {
+            nextTrades.push({
+              id: `calcost-${code}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              strategyId: strategy.id,
+              code,
+              net: 'base',
+              side: 'buy',
+              price: 0,
+              shares: 0,
+              fee: 0,
+              time: now,
+              note: `持仓成本校准（¥${costNow.toFixed(2)} → ¥${wantCost.toFixed(2)}）`,
+              source: 'calibrate',
+              costAdjust: delta,
+            })
+            count++
+            did = true
+          }
+        }
+
+        if (did) {
+          notes.push(
+            `${code} ${curShares.toLocaleString()}→${wantShares.toLocaleString()}份${
+              wantCost !== undefined ? ` / 成本 ¥${wantCost.toFixed(2)}` : ''
+            }`,
+          )
+        }
       }
-      return count
+
+      if (count) {
+        setTrades(nextTrades)
+        const after = matchTrades(nextTrades, ctx)
+        const rec = recomputeLatestBases(strategy.plans, after.ledgerTrades)
+        if (rec.changed) {
+          setStrategyRaw((s) => {
+            const r = recomputeLatestBases(s.plans, after.ledgerTrades)
+            return r.changed ? { ...s, updatedAt: new Date().toISOString(), plans: r.plans } : s
+          })
+        }
+      }
+      return {
+        count,
+        message: count
+          ? `已校准 ${count} 项：${notes.join('；')}`
+          : '份数与成本金额都与账上一致，无需校准',
+      }
     },
-    [addTrade, matched],
+    [trades, strategy, livePortfolio],
   )
 
   /** 演示流水：按当前标的真实 K 线最近 20 根的 [low, high] 区间动态生成，B/S 紧贴真实 K 线；保留真实流水 */
@@ -1080,7 +1171,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setLiveStrategy,
     syncLiveBasePrice,
     restoreLiveStrategy,
-    calibratePositions,
+    calibrateHoldings,
     resetAll,
   }
 

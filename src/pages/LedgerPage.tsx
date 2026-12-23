@@ -33,6 +33,7 @@ import { calcFee, money, pct, round2, roundTick } from '../lib/fee'
 import { isTradingNow } from '../lib/marketData'
 import { openPositionShares } from '../lib/trade'
 import { applyBackup, downloadBackup, parseBackup } from '../lib/backup'
+import { fillNetsOf } from '../lib/basePrice'
 
 const NET_LABEL: Record<NetKind, string> = { base: '底仓', small: '小网', large: '大网' }
 const NET_COLOR: Record<NetKind, string> = { base: 'var(--base)', small: 'var(--small)', large: 'var(--large)' }
@@ -47,6 +48,7 @@ const SOURCE_LABEL: Record<string, string> = {
 }
 
 interface LiveDraft {
+  initialBasePrice: number
   smallLatestBasePrice: number
   largeLatestBasePrice: number
   autoResetBase: boolean
@@ -111,7 +113,7 @@ export default function LedgerPage() {
     syncFullToday,
     setAutoOnOpen,
     setAutoRefresh,
-    calibratePositions,
+    calibrateHoldings,
     ui,
     setUi,
     setLiveStrategy,
@@ -122,7 +124,7 @@ export default function LedgerPage() {
   const [open, setOpen] = useState(false)
   const backupRef = useRef<HTMLInputElement>(null)
   const [calOpen, setCalOpen] = useState(false)
-  const [calTargets, setCalTargets] = useState<Record<string, string>>({})
+  const [calTargets, setCalTargets] = useState<Record<string, { shares: string; cost: string }>>({})
   const [editing, setEditing] = useState<LedgerTrade | null>(null)
   const [editForm, setEditForm] = useState<{ price: number; shares: number; fee: number; time: string; note: string }>({
     price: 0,
@@ -133,6 +135,7 @@ export default function LedgerPage() {
   })
   const [liveOpen, setLiveOpen] = useState(false)
   const [liveDraft, setLiveDraft] = useState<LiveDraft>({
+    initialBasePrice: 1,
     smallLatestBasePrice: 1,
     largeLatestBasePrice: 1,
     autoResetBase: true,
@@ -179,6 +182,8 @@ export default function LedgerPage() {
   const poolFlows = useMemo(() => {
     return [...matched.ledgerTrades]
       .reverse()
+      // 零份数的「成本校准」单只改持仓成本金额，不在交易流水表里占一行
+      .filter((t) => !(t.source === 'calibrate' && t.shares === 0))
       .map((t) => {
         const amount = round2(t.price * t.shares)
         const feeOf = (sh: number) => (t.shares > 0 ? round2((t.fee / t.shares) * sh) : 0)
@@ -225,6 +230,7 @@ export default function LedgerPage() {
         }
         const base = { shares: ps.baseShares, cost: ps.baseCost }
         const grid = { shares: ps.gridShares, cost: ps.gridCost }
+        const cost = round2(ps.baseCost + ps.gridCost)
         const px = meta?.refPrice ?? 0
         const mv = round2(ps.totalShares * px)
         const target = livePortfolio.etfs.find((e) => e.code === p.code)?.baseShares ?? 0
@@ -242,7 +248,8 @@ export default function LedgerPage() {
           conserved: ps.conserved,
           anomaly,
           mv,
-          pnl: round2(mv - ps.baseCost - ps.gridCost),
+          cost,
+          pnl: round2(mv - cost),
           recycled: matched.baseRecycledCash[p.code] ?? 0,
           target,
           ready: target > 0 ? Math.min(1, Math.max(0, base.shares) / target) : 0,
@@ -304,18 +311,35 @@ export default function LedgerPage() {
     setLiveDraft((d) => {
       const base = Math.max(0.001, Number.isFinite(v) ? v : d.largeLatestBasePrice)
       if (d.largeUnit === 'pct') {
-        return { ...d, largeBasePrice: base, largeDiff: round3h((base * d.largeStepPct) / 100) }
+        return { ...d, largeLatestBasePrice: base, largeDiff: round3h((base * d.largeStepPct) / 100) }
       }
-      return { ...d, largeBasePrice: base, largeStepPct: round2h((d.largeDiff / base) * 100) }
+      return { ...d, largeLatestBasePrice: base, largeStepPct: round2h((d.largeDiff / base) * 100) }
     })
   }
-  /** 一键对齐底仓成交均价：同时写入小网 / 大网两个基准草稿 */
+  /** 改初始基准：没有对应网成交时，该网最新基准自动跟随初始基准（有成交则保持最新一笔成交价） */
+  const setDraftInitialBase = (v: number) => {
+    setLiveDraft((d) => {
+      const base = Math.max(0.001, Number.isFinite(v) ? v : d.initialBasePrice)
+      const nextSmall = editHasFill.small ? d.smallLatestBasePrice : base
+      const nextLarge = editHasFill.large ? d.largeLatestBasePrice : base
+      const largeDiff =
+        d.largeUnit === 'pct' ? round3h((nextLarge * d.largeStepPct) / 100) : d.largeDiff
+      return {
+        ...d,
+        initialBasePrice: base,
+        smallLatestBasePrice: nextSmall,
+        largeLatestBasePrice: nextLarge,
+        largeDiff,
+      }
+    })
+  }
+  /** 一键对齐底仓成交均价：同时写入小网 / 大网两个「最新基准」草稿（初始基准不动） */
   const setDraftBothBases = (v: number) => {
     if (!(v > 0)) return
     setLiveDraft((d) => {
       const base = Math.max(0.001, v)
       const largeDiff = d.largeUnit === 'pct' ? round3h((base * d.largeStepPct) / 100) : d.largeDiff
-      return { ...d, smallBasePrice: base, largeBasePrice: base, largeDiff }
+      return { ...d, smallLatestBasePrice: base, largeLatestBasePrice: base, largeDiff }
     })
   }
 
@@ -334,6 +358,7 @@ export default function LedgerPage() {
     const pctV = round2h(target.largeStep * 100)
     setLiveEditCode(target.code)
     setLiveDraft({
+      initialBasePrice: target.initialBasePrice,
       smallLatestBasePrice: smallBase,
       largeLatestBasePrice: largeBase,
       autoResetBase: plan.autoResetBase !== false,
@@ -354,6 +379,15 @@ export default function LedgerPage() {
   const editComp = (liveEditCode ? livePortfolio.etfs.find((e) => e.code === liveEditCode) : undefined) || active
   const editPlan = editComp ? strategy.plans.find((p) => p.code === editComp.code) : undefined
   const editBaseAvg = editComp ? baseAvgOf(editComp.code) : 0
+  const editHasFill = (() => {
+    const out = { small: false, large: false }
+    if (!editComp) return out
+    for (const t of matched.ledgerTrades) {
+      if (t.code !== editComp.code || t.source === 'demo') continue
+      for (const n of fillNetsOf(t)) out[n] = true
+    }
+    return out
+  })()
   const draftCompRatio = liveDraft.turnCompOn
     ? Math.min(0.05, Math.max(0.0001, liveDraft.turnCompPct / 100))
     : 0
@@ -367,6 +401,7 @@ export default function LedgerPage() {
 
   const saveLiveEdit = () => {
     if (!editComp) return
+    const initialBase = Math.max(0.001, liveDraft.initialBasePrice || editComp.initialBasePrice)
     const smallBase = Math.max(0.001, liveDraft.smallLatestBasePrice || editComp.smallLatestBasePrice)
     const largeBase = Math.max(0.001, liveDraft.largeLatestBasePrice || editComp.largeLatestBasePrice)
     const smallStep = Math.min(0.15, Math.max(0.0005, liveDraft.smallStepPct / 100))
@@ -393,17 +428,18 @@ export default function LedgerPage() {
       turnComp: Number(turnComp.toFixed(4)),
     }
     const summary =
-      `实盘微调：小网最新基准 ${smallBase.toFixed(3)}、大网最新基准 ${largeBase.toFixed(3)}（成交后自动更新${liveDraft.autoResetBase ? '开' : '关'}）；` +
+      `实盘微调：初始基准 ${initialBase.toFixed(3)}；小网最新基准 ${smallBase.toFixed(3)}、大网最新基准 ${largeBase.toFixed(3)}（成交后自动更新${liveDraft.autoResetBase ? '开' : '关'}）；` +
       `小网 ${(smallStep * 100).toFixed(2)}%×${smallCount}格/${smallShares.toLocaleString()}份；` +
       `大网 ${(largeStep * 100).toFixed(2)}%（约${roundTick(largeStep * largeBase).toFixed(3)}元）×${largeCount}格/${largeShares.toLocaleString()}份；` +
       `拐点补偿${liveDraft.turnCompOn ? ` ${(turnComp * 100).toFixed(2)}%` : '关'}（历史流水不变）`
     setLiveStrategy(editComp.code, live, summary, {
+      initialBasePrice: roundTick(initialBase),
       smallLatestBasePrice: roundTick(smallBase),
       largeLatestBasePrice: roundTick(largeBase),
       autoResetBase: liveDraft.autoResetBase,
     })
     setLiveOpen(false)
-    toast.show('已保存实盘微调：历史流水未改动，小网/大网最新基准与后续触发线已同步锁定')
+    toast.show('已保存实盘微调：初始基准 / 小网最新基准 / 大网最新基准与后续触发线已同步锁定（历史流水未改动）')
   }
 
   const formComp = livePortfolio.etfs.find((e) => e.code === form.code)
@@ -453,8 +489,14 @@ export default function LedgerPage() {
   }
 
   const openCalibrate = () => {
-    const init: Record<string, string> = {}
-    for (const e of livePortfolio.etfs) init[e.code] = String(openSharesMap[e.code] ?? 0)
+    const init: Record<string, { shares: string; cost: string }> = {}
+    for (const e of livePortfolio.etfs) {
+      const ps = matched.positionsByCode[e.code]
+      init[e.code] = {
+        shares: String(openSharesMap[e.code] ?? 0),
+        cost: round2((ps?.baseCost ?? 0) + (ps?.gridCost ?? 0)).toFixed(2),
+      }
+    }
     setCalTargets(init)
     setCalOpen(true)
   }
@@ -848,8 +890,8 @@ export default function LedgerPage() {
             >
               <Database size={12} /> 补拉今日全部 1m
             </button>
-            <button className="btn h-7" onClick={openCalibrate} title="按券商 App 实际持仓份数一键抹平差异">
-              <Pencil size={12} /> 校准
+            <button className="btn h-7" onClick={openCalibrate} title="按券商 App 实际持仓份数 / 成本金额一键校准">
+              <Pencil size={12} /> 校准持仓
             </button>
             <button
               className="btn btn-ghost h-7 w-7 px-0"
@@ -928,10 +970,19 @@ export default function LedgerPage() {
             }
             icon={<ShieldCheck size={14} />}
             right={
-              <span className="text-[10.5px] muted num">
-                合计市值 ¥{money(shownPositions.reduce((s, p) => s + p.mv, 0), 0)} · 底仓回笼现金 ¥
-                {money(shownPositions.reduce((s, p) => s + p.recycled, 0), 2)}
-              </span>
+              <div className="flex items-center gap-2 flex-wrap justify-end">
+                <span className="text-[10.5px] muted num">
+                  合计市值 ¥{money(shownPositions.reduce((s, p) => s + p.mv, 0), 0)} · 底仓回笼现金 ¥
+                  {money(shownPositions.reduce((s, p) => s + p.recycled, 0), 2)}
+                </span>
+                <button
+                  className="btn h-6 px-2 text-[10.5px]"
+                  onClick={openCalibrate}
+                  title="手动设置每只 ETF 的真实持仓份数与持仓成本金额"
+                >
+                  <Pencil size={11} /> 设置持仓（份数 / 金额）
+                </button>
+              </div>
             }
           />
         </div>
@@ -945,9 +996,9 @@ export default function LedgerPage() {
                 <th>底仓份数</th>
                 <th>小网</th>
                 <th>大网</th>
+                <th>持仓成本</th>
                 <th>合计市值</th>
                 <th>浮盈</th>
-                <th>底仓市值（初始 → 当前）</th>
                 <th>底仓回笼现金</th>
               </tr>
             </thead>
@@ -981,6 +1032,9 @@ export default function LedgerPage() {
                     style={{ color: p.base.shares < 0 ? 'var(--danger)' : 'var(--base)', fontWeight: 600 }}
                   >
                     {p.base.shares.toLocaleString()}
+                    <div className="text-[9.5px] muted font-normal">
+                      建仓 {p.base.shares.toLocaleString()} / {p.target.toLocaleString()}
+                    </div>
                   </td>
                   <td className="num" style={{ color: 'var(--small)' }}>
                     {p.smallShares.toLocaleString()}
@@ -988,15 +1042,15 @@ export default function LedgerPage() {
                   <td className="num" style={{ color: 'var(--large)' }}>
                     {p.largeShares.toLocaleString()}
                   </td>
+                  <td className="num">
+                    ¥{money(p.cost, 2)}
+                    <div className="text-[9.5px] muted">
+                      均价 {p.totalShares > 0 ? (p.cost / p.totalShares).toFixed(3) : '—'}
+                    </div>
+                  </td>
                   <td className="num">¥{money(p.mv, 2)}</td>
                   <td className="num" style={{ color: p.pnl >= 0 ? 'var(--up)' : 'var(--down)' }}>
                     {p.pnl >= 0 ? '+' : '-'}¥{money(Math.abs(p.pnl), 2)}
-                  </td>
-                  <td className="num text-[10.5px]">
-                    ¥{money(p.initialBaseCost, 0)} → ¥{money(Math.max(0, p.base.shares) * p.px, 0)}
-                    <div className="muted">
-                      建仓 {p.base.shares.toLocaleString()} / {p.target.toLocaleString()}
-                    </div>
                   </td>
                   <td className="num" style={{ color: p.recycled > 0 ? 'var(--cash)' : 'var(--muted)' }}>
                     ¥{money(p.recycled, 2)}
@@ -1726,12 +1780,12 @@ export default function LedgerPage() {
         )}
       </Modal>
 
-      {/* ===== 校准持仓份数（按券商 App 实际持仓一键抹平差异） ===== */}
+      {/* ===== 校准真实持仓（份数 + 成本金额） ===== */}
       <Modal
         open={calOpen}
         onClose={() => setCalOpen(false)}
-        title="校准持仓份数"
-        width={560}
+        title="校准真实持仓（份数 / 成本金额）"
+        width={760}
         footer={
           <>
             <button className="btn" onClick={() => setCalOpen(false)}>
@@ -1740,21 +1794,21 @@ export default function LedgerPage() {
             <button
               className="btn btn-primary"
               onClick={() => {
-                const targets: Record<string, number> = {}
+                const targets: Record<string, { shares?: number; cost?: number }> = {}
                 for (const [c, v] of Object.entries(calTargets)) {
-                  const n = Number(v)
-                  if (Number.isFinite(n) && n >= 0) targets[c] = n
+                  const t: { shares?: number; cost?: number } = {}
+                  const sh = Number(v?.shares)
+                  if (v?.shares !== '' && Number.isFinite(sh) && sh >= 0) t.shares = Math.max(0, Math.round(sh))
+                  const co = Number(v?.cost)
+                  if (v?.cost !== '' && Number.isFinite(co) && co >= 0) t.cost = round2(co)
+                  if (t.shares !== undefined || t.cost !== undefined) targets[c] = t
                 }
-                const count = calibratePositions(targets)
+                const r = calibrateHoldings(targets)
                 setCalOpen(false)
-                toast.show(
-                  count
-                    ? `已生成 ${count} 笔持仓校准流水（归属记为底仓，抹平与券商 App 的份数差异）`
-                    : '所有标的份数与账上一致，无需校准',
-                )
+                toast.show(r.message)
               }}
             >
-              一键校准
+              保存持仓校准
             </button>
           </>
         }
@@ -1763,55 +1817,98 @@ export default function LedgerPage() {
           className="rounded-[7px] p-2.5 mb-3 text-[11px] muted leading-relaxed"
           style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}
         >
-          核对券商 App 当前持仓总份数（含底仓 + 网格），填到下面「券商实际份数」；差异部分会按现价生成一笔
-          <b style={{ color: 'var(--text)' }}>「持仓校准」</b>调整流水（多退少补，归属记到底仓），方便抹平滑点/漏记/手动做 T 的微小差异。
+          直接按券商 App 填「真实总份数」和「真实持仓成本金额」：
+          <b style={{ color: 'var(--text)' }}>份数差异</b>会生成一笔底仓校准流水（不生成高抛待回补）；
+          <b style={{ color: 'var(--text)' }}>金额差异</b>记为该标的持仓成本校准（只影响持仓成本 / 浮盈，不改份数、共用池与已实现利润）。
+          市值 = 真实份数 × 实时现价，自动计算。
         </div>
-        <table className="grid-table">
-          <thead>
-            <tr>
-              <th>标的</th>
-              <th>账上总份数</th>
-              <th>券商实际份数</th>
-              <th>将调整</th>
-            </tr>
-          </thead>
-          <tbody>
-            {livePortfolio.etfs.map((e) => {
-              const cur = openSharesMap[e.code] ?? 0
-              const target = Number(calTargets[e.code] ?? '')
-              const diff = Number.isFinite(target) ? Math.round(target) - cur : 0
-              return (
-                <tr key={e.code}>
-                  <td>
-                    <span className="mono">{e.code}</span>{' '}
-                    <span className="muted text-[11px]">{e.meta.shortName}</span>
-                  </td>
-                  <td className="num">{cur.toLocaleString()}</td>
-                  <td>
-                    <input
-                      type="number"
-                      className="input h-[24px] px-1 w-[110px] text-[11px] num text-right"
-                      step={100}
-                      min={0}
-                      value={calTargets[e.code] ?? ''}
-                      onChange={(ev) => setCalTargets({ ...calTargets, [e.code]: ev.target.value })}
-                    />
-                  </td>
-                  <td className="num" style={{ color: diff === 0 ? 'var(--muted)' : diff > 0 ? 'var(--up)' : 'var(--down)' }}>
-                    {diff === 0 ? '—' : `${diff > 0 ? '补买' : '减记'} ${Math.abs(diff).toLocaleString()} 份`}
+        <div className="overflow-auto">
+          <table className="grid-table">
+            <thead>
+              <tr>
+                <th>标的</th>
+                <th>账上份数</th>
+                <th>真实份数</th>
+                <th>账上成本</th>
+                <th>真实成本金额（元）</th>
+                <th>将调整</th>
+              </tr>
+            </thead>
+            <tbody>
+              {livePortfolio.etfs.map((e) => {
+                const cur = openSharesMap[e.code] ?? 0
+                const ps = matched.positionsByCode[e.code]
+                const curCost = round2((ps?.baseCost ?? 0) + (ps?.gridCost ?? 0))
+                const v = calTargets[e.code] ?? { shares: String(cur), cost: curCost.toFixed(2) }
+                const targetSh = Number(v.shares)
+                const diff = v.shares !== '' && Number.isFinite(targetSh) ? Math.round(targetSh) - cur : 0
+                const targetCost = Number(v.cost)
+                const costDiff =
+                  v.cost !== '' && Number.isFinite(targetCost) ? round2(targetCost - curCost) : 0
+                return (
+                  <tr key={e.code}>
+                    <td>
+                      <span className="mono">{e.code}</span>{' '}
+                      <span className="muted text-[11px]">{e.meta.shortName}</span>
+                    </td>
+                    <td className="num">{cur.toLocaleString()}</td>
+                    <td>
+                      <input
+                        type="number"
+                        className="input h-[24px] px-1 w-[104px] text-[11px] num text-right"
+                        step={100}
+                        min={0}
+                        value={v.shares}
+                        onChange={(ev) =>
+                          setCalTargets({ ...calTargets, [e.code]: { ...v, shares: ev.target.value } })
+                        }
+                      />
+                    </td>
+                    <td className="num">¥{money(curCost, 2)}</td>
+                    <td>
+                      <input
+                        type="number"
+                        className="input h-[24px] px-1 w-[110px] text-[11px] num text-right"
+                        step={100}
+                        min={0}
+                        value={v.cost}
+                        onChange={(ev) =>
+                          setCalTargets({ ...calTargets, [e.code]: { ...v, cost: ev.target.value } })
+                        }
+                      />
+                    </td>
+                    <td className="num text-[10.5px]">
+                      <span
+                        style={{
+                          color: diff === 0 ? 'var(--muted)' : diff > 0 ? 'var(--up)' : 'var(--down)',
+                        }}
+                      >
+                        {diff === 0 ? '份数不变' : `${diff > 0 ? '补买' : '减记'} ${Math.abs(diff).toLocaleString()} 份`}
+                      </span>
+                      <br />
+                      <span
+                        style={{
+                          color: Math.abs(costDiff) < 0.005 ? 'var(--muted)' : 'var(--warn)',
+                        }}
+                      >
+                        {Math.abs(costDiff) < 0.005
+                          ? '成本不变'
+                          : `成本 ${costDiff > 0 ? '+' : '−'}¥${money(Math.abs(costDiff), 2)}`}
+                      </span>
+                    </td>
+                  </tr>
+                )
+              })}
+              {!livePortfolio.etfs.length && (
+                <tr>
+                  <td colSpan={6} className="text-center muted py-4">
+                    没有已启用的标的
                   </td>
                 </tr>
-              )
-            })}
-            {!livePortfolio.etfs.length && (
-              <tr>
-                <td colSpan={4} className="text-center muted py-4">
-                  没有已启用的标的
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+              )}
+            </tbody>
+          </table>
+        </div>
       </Modal>
 
       {/* ===== ✏️ 微调实盘策略 ===== */}
@@ -1837,11 +1934,11 @@ export default function LedgerPage() {
         >
           <div className="text-[11px] leading-relaxed min-w-0">
             <div className="font-semibold flex items-center gap-1" style={{ color: 'var(--base)' }}>
-              <Lock size={12} /> 两层基准已锁定，不随 30 秒实时行情 / 未成交 1m 同步变动
+              <Lock size={12} /> 基准价可在这里手动设置，保存后不随 30 秒实时行情 / 未成交 1m 同步变动
             </div>
             <div className="muted text-[10.5px]">
-              <span style={{ color: 'var(--muted)' }}>初始基准 {editComp?.initialBasePrice.toFixed(3) ?? '—'}（固定参考，永不改动）</span>
-              ；小网 / 大网最新基准各自独立，仅在对应网成交、改/删流水回算或本弹窗保存时改写。
+              <span style={{ color: 'var(--muted)' }}>初始基准 {editComp?.initialBasePrice.toFixed(3) ?? '—'}（固定参考）</span>
+              ：建档/初始底仓的起始价，保存后可设；小网 / 大网最新基准各自独立——没有成交时等于初始基准，有成交时取该网最新一笔成交价；改/删流水会自动按剩余流水回算。
             </div>
           </div>
           <button
@@ -1882,10 +1979,24 @@ export default function LedgerPage() {
             </button>
           </div>
           <div
-            className="rounded-[6px] px-2 py-1.5 mb-2 text-[10.5px] num"
-            style={{ background: 'var(--bg)', color: 'var(--muted)', border: '1px dashed var(--border)' }}
+            className="rounded-[6px] px-2.5 py-2 mb-2.5"
+            style={{ background: 'var(--bg)', border: '1px dashed var(--border)' }}
           >
-            初始基准 {editComp?.initialBasePrice.toFixed(3) ?? '—'}（灰字固定参考，永不随成交/行情改动）
+            <div className="flex items-end gap-2 flex-wrap">
+              <div className="w-[160px]">
+                <div className="text-[10.5px] mb-1 font-medium" style={{ color: 'var(--muted)' }}>
+                  初始基准价（初始建仓参考）
+                </div>
+                <NumberField value={liveDraft.initialBasePrice} step={0.001} onChange={setDraftInitialBase} />
+              </div>
+              <div className="text-[10px] muted leading-relaxed num pb-1">
+                当前 {editComp?.initialBasePrice.toFixed(3) ?? '—'} · 保存后固定参考，不随成交/行情改动
+                <br />
+                {!editHasFill.small || !editHasFill.large
+                  ? `未成交的网（${[!editHasFill.small ? '小网' : '', !editHasFill.large ? '大网' : ''].filter(Boolean).join('、')}）会跟随初始基准`
+                  : '小网/大网均已有成交，最新基准保持各自最后一笔成交价'}
+              </div>
+            </div>
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -1939,7 +2050,7 @@ export default function LedgerPage() {
           <div className="text-[10px] muted mt-1 leading-relaxed num">
             <Lock size={9} className="inline mr-0.5" style={{ color: 'var(--base)' }} />
             现价 {editComp?.meta.refPrice.toFixed(3) ?? '—'} · 底仓均价 {editBaseAvg > 0 ? editBaseAvg.toFixed(3) : '—'} ·
-            初始基准永不变（{editComp?.initialBasePrice.toFixed(3) ?? '—'}）
+            初始基准保存后不随行情/成交改动（当前 {editComp?.initialBasePrice.toFixed(3) ?? '—'}）
           </div>
         </div>
 

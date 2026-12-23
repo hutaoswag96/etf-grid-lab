@@ -185,6 +185,7 @@ export function matchTrades(trades: Trade[], ctx?: LedgerContext): MatchResult {
   const baseLots: Record<string, OpenLot[]> = {}
   const highSells: Record<string, BaseHighSell[]> = {}
   const totals: Record<string, number> = {}
+  const costAdjustByCode: Record<string, number> = {}
 
   const getGrid = (code: string) => (gridLots[code] ??= [])
   const getBase = (code: string) => (baseLots[code] ??= [])
@@ -192,6 +193,13 @@ export function matchTrades(trades: Trade[], ctx?: LedgerContext): MatchResult {
   const addAlloc = (id: string, a: LedgerTrade['allocations'][number]) => {
     if (!allocations[id]) allocations[id] = []
     allocations[id].push(a)
+  }
+
+  // 成本校准单（source='calibrate' + costAdjust）：不参与份数/配对/资金池，只把金额差摊到当前未平批次成本
+  for (const t of sorted) {
+    if (t.source === 'calibrate' && typeof t.costAdjust === 'number' && Number.isFinite(t.costAdjust)) {
+      costAdjustByCode[t.code] = round2((costAdjustByCode[t.code] ?? 0) + t.costAdjust)
+    }
   }
 
   for (const t of sorted) {
@@ -328,22 +336,27 @@ export function matchTrades(trades: Trade[], ctx?: LedgerContext): MatchResult {
       const holdDays = Math.max(0, Math.round((parseTime(t.time) - parseTime(lot.time)) / 86400000))
 
       if (lot.net === 'base') {
-        // 跨归属扣减底仓：底仓份数真实减少，并生成「底仓高抛（待低吸回补）」记录
-        const hs: BaseHighSell = {
-          id: `hs-${t.id}-${getHigh(code).length}`,
-          code,
-          sellTradeId: t.id,
-          sellTime: t.time,
-          sellPrice: price,
-          shares: take,
-          remainingShares: take,
-          proceeds: calc.sellProceeds,
-          buybacks: [],
-          status: 'pending',
+        if (t.source === 'calibrate') {
+          // 持仓校准减记：只修正底仓份数，不生成高抛待回补、不计回笼现金
+          addAlloc(t.id, { net: 'base', shares: take, kind: 'base-sell' })
+        } else {
+          // 跨归属扣减底仓：底仓份数真实减少，并生成「底仓高抛（待低吸回补）」记录
+          const hs: BaseHighSell = {
+            id: `hs-${t.id}-${getHigh(code).length}`,
+            code,
+            sellTradeId: t.id,
+            sellTime: t.time,
+            sellPrice: price,
+            shares: take,
+            remainingShares: take,
+            proceeds: calc.sellProceeds,
+            buybacks: [],
+            status: 'pending',
+          }
+          getHigh(code).push(hs)
+          baseRecycledCash[code] = round2((baseRecycledCash[code] || 0) + calc.sellProceeds)
+          addAlloc(t.id, { net: 'base', shares: take, kind: 'base-sell' })
         }
-        getHigh(code).push(hs)
-        baseRecycledCash[code] = round2((baseRecycledCash[code] || 0) + calc.sellProceeds)
-        addAlloc(t.id, { net: 'base', shares: take, kind: 'base-sell' })
       } else {
         const pid = `${lot.tradeId}->${t.id}-${matches.length}`
         matches.push({
@@ -430,6 +443,22 @@ export function matchTrades(trades: Trade[], ctx?: LedgerContext): MatchResult {
         .reduce((s, m) => s + m.netProfit, 0)
       reasons[t.id] = `自动匹配${NET_NAME[gridPart[0].net]}未平买入 ${gridPart.reduce((s, a) => s + a.shares, 0).toLocaleString()} 份，本笔净赚 ${profit >= 0 ? '+' : '−'}¥${moneyAbs(profit)}`
     }
+  }
+
+  // 把成本校准金额按份数比例摊到未平批次（优先底仓批次，避免影响网格占用池；无底仓时再摊到网格批次）
+  for (const [code, adj] of Object.entries(costAdjustByCode)) {
+    if (Math.abs(adj) < 0.005) continue
+    const baseOpen = (baseLots[code] ?? []).filter((l) => l.shares > 1e-9)
+    const gridOpen = (gridLots[code] ?? []).filter((l) => l.shares > 1e-9)
+    const lots = baseOpen.length ? baseOpen : gridOpen
+    const total = lots.reduce((s, l) => s + l.shares, 0)
+    if (!(total > 0)) continue
+    let remain = adj
+    lots.forEach((lot, i) => {
+      const part = i === lots.length - 1 ? remain : round2(adj * (lot.shares / total))
+      lot.cost = round2(lot.cost + part)
+      remain = round2(remain - part)
+    })
   }
 
   // 汇总每只标的的真实总持仓守恒快照
